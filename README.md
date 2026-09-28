@@ -147,7 +147,7 @@ cd Meeting-Summarizer
 
 ## Demo Video
 
-Watch the demo video here - https://www.youtube.com/watch?v=Z0_jyGx38oQ 
+Watch the demo video here: https://www.youtube.com/watch?v=Z0_jyGx38oQ 
 
 ---
 
@@ -168,7 +168,7 @@ Meeting-Summarizer/
 │   ├── tailwind.config.js      # Custom theme (Obsidian dark base, Indigo & Coral accents)
 │   ├── postcss.config.js       # PostCSS configuration for Tailwind
 │   └── src/
-│       ├── main.jsx            # React root entry point
+│       ├── main.jsx            # Root entry point
 │       ├── App.jsx             # Main application orchestrator & tab state machine
 │       ├── index.css           # Global Tailwind directives & glassmorphism utilities
 │       ├── components/
