@@ -1183,7 +1183,7 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(data_no_tasks['per_meeting_insights'][0]['total'], 0)
 
     def test_analytics_metrics_global_action_items_filtering_and_updates(self):
-        today_str = datetime.now(timezone.utc).date().isoformat()
+        today_str = analytics_service.get_app_today().isoformat()
         id_a = self._upload_sample('Alpha_Product_Sync.mp3', b'audio-a').get_json()['meeting_id']
         id_b = self._upload_sample('Beta_Infra_Review.mp3', b'audio-b').get_json()['meeting_id']
 
