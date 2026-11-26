@@ -1,10 +1,21 @@
-export const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+export const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
 
 export const API_ENDPOINTS = {
   upload: `${API_BASE_URL}/api/upload`,
   transcribe: `${API_BASE_URL}/api/transcribe`,
   summarize: `${API_BASE_URL}/api/summarize`,
   meetings: `${API_BASE_URL}/api/meetings`,
+  meetingsList: ({ page = 1, per_page } = {}) => {
+    const query = new URLSearchParams();
+    if (page && Number(page) > 1) {
+      query.set('page', String(page));
+    }
+    if (per_page) {
+      query.set('per_page', String(per_page));
+    }
+    const qs = query.toString();
+    return qs ? `${API_BASE_URL}/api/meetings?${qs}` : `${API_BASE_URL}/api/meetings`;
+  },
   meetingById: (id) => `${API_BASE_URL}/api/meetings/${id}`,
   meetingAudio: (id) => `${API_BASE_URL}/api/meetings/${id}/audio`,
   meetingActionItems: (meetingId) => `${API_BASE_URL}/api/meetings/${meetingId}/action-items`,

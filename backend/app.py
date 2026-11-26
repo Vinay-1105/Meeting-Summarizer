@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -7,6 +8,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from groq import (
     APIConnectionError,
     APIStatusError,
@@ -36,13 +39,21 @@ from analytics_service import (
     ALLOWED_DEADLINE_FILTERS,
     ALLOWED_PRIORITY_FILTERS,
     ALLOWED_STATUS_FILTERS,
+    DEFAULT_ACTION_ITEMS_PER_PAGE,
+    DEFAULT_MEETINGS_PER_PAGE,
+    MAX_PAGE_SIZE,
+    _to_app_date,
     build_analytics_payload,
     classify_deadline,
     compute_task_metrics,
+    get_app_timezone,
+    list_paginated_meetings,
+    parse_pagination_params,
     query_global_action_items,
 )
 from export_service import (
     ExportDataError,
+    build_export_filename,
     generate_action_items_csv,
     generate_meeting_docx,
     generate_meeting_pdf,
@@ -61,22 +72,66 @@ AUDIO_MIMETYPES = {
     '.wav': 'audio/wav',
     '.m4a': 'audio/mp4',
 }
+ALLOWED_UPLOAD_MIMETYPES = {
+    'mp3': {'audio/mpeg', 'audio/mp3', 'audio/x-mpeg', 'audio/x-mp3', 'audio/mpeg3', 'audio/x-mpeg3'},
+    'wav': {'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave'},
+    'm4a': {'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/aac', 'audio/mp4a-latm', 'video/mp4'},
+}
+GENERIC_UPLOAD_MIMETYPES = {'', 'application/octet-stream', 'binary/octet-stream'}
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB limit aligned with Groq Whisper API
+MAX_TRANSCRIPT_CHARS = 500_000
+MAX_SEARCH_QUERY_CHARS = 200
 DEFAULT_CORS_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000']
+VALID_RANGE_HEADER_RE = re.compile(r'^bytes=(\d+-\d*|-\d+)(\s*,\s*(\d+-\d*|-\d+))*$')
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 def _is_debug_mode() -> bool:
-    """Determine Flask debug mode strictly from environment variables."""
-    raw = os.getenv('FLASK_DEBUG')
-    if raw is not None:
-        return raw.strip().lower() in {'1', 'true', 'yes'}
-    return os.getenv('FLASK_ENV', '').strip().lower() == 'development'
+    """Keep Flask debug mode disabled by default unless FLASK_DEBUG is explicitly true."""
+    return _parse_bool_env('FLASK_DEBUG', default=False)
+
+
+def _configure_logging(flask_app: Flask) -> None:
+    """Configure structured server logging driven by LOG_LEVEL without duplicating handlers."""
+    raw_level = str(flask_app.config.get('LOG_LEVEL') or os.getenv('LOG_LEVEL', 'INFO')).strip().upper()
+    resolved_level = getattr(logging, raw_level, None)
+    if not isinstance(resolved_level, int):
+        resolved_level = logging.INFO
+
+    formatter = logging.Formatter(
+        fmt='%(asctime)s | %(levelname)s | %(name)s | %(message)s',
+        datefmt='%Y-%m-%dT%H:%M:%SZ',
+    )
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(resolved_level)
+
+    tagged = [h for h in root_logger.handlers if getattr(h, '_meeting_assistant_handler', False)]
+    if not tagged:
+        handler = logging.StreamHandler()
+        handler._meeting_assistant_handler = True  # type: ignore[attr-defined]
+        handler.setFormatter(formatter)
+        root_logger.addHandler(handler)
+    else:
+        tagged[0].setFormatter(formatter)
+
+    flask_app.logger.setLevel(resolved_level)
 
 
 def _parse_cors_origins() -> list[str]:
-    """Parse explicit allowed CORS origins from CORS_ORIGINS env var."""
+    """Parse explicit allowed CORS origins from CORS_ORIGINS env var (rejecting wildcards)."""
     raw = os.getenv('CORS_ORIGINS', '')
-    origins = [origin.strip() for origin in raw.split(',') if origin.strip()]
+    origins = [
+        origin.strip().rstrip('/')
+        for origin in raw.split(',')
+        if origin.strip() and origin.strip() != '*'
+    ]
     return origins or list(DEFAULT_CORS_ORIGINS)
 
 
@@ -91,13 +146,41 @@ def extract_allowed_extension(raw_filename: str | None) -> str | None:
     return ext if ext in ALLOWED_EXTENSIONS else None
 
 
+def validate_audio_mimetype(ext: str, raw_mimetype: str | None) -> bool:
+    """Validate uploaded MIME type, allowing generic octet-stream fallback to magic-byte inspection."""
+    normalized = (raw_mimetype or '').split(';', 1)[0].strip().lower()
+    if normalized in GENERIC_UPLOAD_MIMETYPES:
+        return True
+    return normalized in ALLOWED_UPLOAD_MIMETYPES.get(ext, set())
+
+
+def validate_audio_signature(ext: str, header: bytes) -> bool:
+    """Inspect magic bytes of the uploaded audio stream to verify it matches the declared format."""
+    if not header:
+        return False
+
+    if ext == 'mp3':
+        # ID3v2 container tag or MPEG ADTS/frame sync word
+        if header.startswith(b'ID3'):
+            return True
+        return len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0
+
+    if ext == 'wav':
+        return len(header) >= 12 and header[:4] == b'RIFF' and header[8:12] == b'WAVE'
+
+    if ext == 'm4a':
+        # ISO Base Media File Format container ('ftyp' box at offset 4)
+        return len(header) >= 12 and header[4:8] == b'ftyp'
+
+    return False
+
+
 def sanitize_display_filename(raw_filename: str, ext: str) -> str:
     """
-    Produce a safe display filename that preserves Unicode characters (e.g., Hindi,
-    Chinese) and guarantees the validated extension is retained.
+    Produce a safe display filename that preserves Unicode characters while stripping
+    directory traversal tokens and control characters, retaining the validated extension.
     """
     basename = Path(raw_filename.replace('\\', '/')).name
-    # Remove null bytes and ASCII control characters
     cleaned = re.sub(r'[\x00-\x1f\x7f]', '', basename).strip().lstrip('.')
     stem = Path(cleaned).stem.strip().rstrip('.')
     if not stem:
@@ -111,8 +194,7 @@ def sanitize_display_filename(raw_filename: str, ext: str) -> str:
 def build_storage_filename(display_filename: str, ext: str) -> str:
     """Generate a unique, ASCII-safe server-side filename preserving the extension."""
     ascii_stem = secure_filename(Path(display_filename).stem) or 'audio'
-    max_stem_len = 180
-    ascii_stem = ascii_stem[:max_stem_len]
+    ascii_stem = ascii_stem[:180]
     return f'{uuid.uuid4().hex}_{ascii_stem}.{ext}'
 
 
@@ -140,14 +222,78 @@ def _parse_positive_int(value) -> int | None:
     return value
 
 
+def _parse_positive_route_id(raw_value: str, label: str = 'meeting_id') -> int | None:
+    """Strictly validate a URL path parameter as a positive integer."""
+    if not isinstance(raw_value, str) or not re.fullmatch(r'\d+', raw_value):
+        return None
+    parsed = int(raw_value)
+    return parsed if parsed > 0 else None
+
+
+def _parse_json_dict(allow_empty: bool = False) -> tuple[dict | None, str | None]:
+    """
+    Strictly parse JSON request payloads:
+    - Distinguishes empty bodies from malformed JSON (returning a 400 error on syntax errors).
+    - Requires top-level JSON objects (dict).
+    """
+    raw_bytes = request.get_data(cache=True)
+    if not raw_bytes or not raw_bytes.strip():
+        if allow_empty:
+            return {}, None
+        return None, 'JSON request body is required.'
+
+    try:
+        parsed = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, 'Malformed JSON request body.'
+
+    if not isinstance(parsed, dict):
+        return None, 'JSON request body must be a JSON object.'
+
+    return parsed, None
+
+
+def _validate_range_header(range_header: str, file_size: int) -> bool:
+    """Validate HTTP Range header syntax and byte bounds against actual file_size."""
+    cleaned = range_header.strip()
+    if not VALID_RANGE_HEADER_RE.match(cleaned):
+        return False
+    if file_size <= 0:
+        return False
+
+    spec_list = cleaned[len('bytes='):].split(',')
+    for part in spec_list:
+        token = part.strip()
+        start_str, end_str = token.split('-', 1)
+        if not start_str and not end_str:
+            return False
+        if not start_str:
+            # Suffix byte range: bytes=-N
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                return False
+        else:
+            start = int(start_str)
+            if start >= file_size:
+                return False
+            if end_str:
+                end = int(end_str)
+                if end < start:
+                    return False
+    return True
+
+
 def _validate_action_item_payload(data: dict, partial: bool = False) -> tuple[dict | None, str | None]:
     """Validate and normalize action-item fields for create (partial=False) or patch (partial=True)."""
     if not isinstance(data, dict):
         return None, 'Invalid JSON request body.'
 
     allowed_keys = {'description', 'assignee', 'priority', 'deadline', 'is_completed'}
-    provided_keys = set(data.keys()) & allowed_keys
+    unknown_keys = set(data.keys()) - allowed_keys
+    if unknown_keys:
+        return None, f"Unsupported field(s): {', '.join(sorted(unknown_keys))}."
 
+    provided_keys = set(data.keys()) & allowed_keys
     if partial and not provided_keys:
         return None, 'At least one updatable field (description, assignee, priority, deadline, is_completed) is required.'
 
@@ -157,7 +303,9 @@ def _validate_action_item_payload(data: dict, partial: bool = False) -> tuple[di
         raw_desc = data.get('description')
         if not isinstance(raw_desc, str) or not raw_desc.strip():
             return None, 'Action item description must be a non-empty string.'
-        desc = raw_desc.strip()
+        desc = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', raw_desc).strip()
+        if not desc:
+            return None, 'Action item description must be a non-empty string.'
         if len(desc) > 600:
             return None, 'Action item description cannot exceed 600 characters.'
         cleaned['description'] = desc
@@ -168,7 +316,10 @@ def _validate_action_item_payload(data: dict, partial: bool = False) -> tuple[di
             raw_assignee = 'TBD'
         if not isinstance(raw_assignee, str):
             return None, 'Assignee must be a string.'
-        cleaned['assignee'] = (raw_assignee.strip() or 'TBD')[:120]
+        assignee = re.sub(r'[\x00-\x1f\x7f]', ' ', raw_assignee).strip() or 'TBD'
+        if len(assignee) > 120:
+            return None, 'Assignee cannot exceed 120 characters.'
+        cleaned['assignee'] = assignee
 
     if 'priority' in data or not partial:
         raw_priority = data.get('priority', 'medium')
@@ -176,7 +327,7 @@ def _validate_action_item_payload(data: dict, partial: bool = False) -> tuple[di
             return None, 'Priority must be low, medium, or high.'
         norm_priority = raw_priority.strip().lower()
         if norm_priority not in ALLOWED_PRIORITIES:
-            return None, "Priority must be one of: low, medium, high."
+            return None, 'Priority must be one of: low, medium, high.'
         cleaned['priority'] = norm_priority
 
     if 'deadline' in data or not partial:
@@ -185,7 +336,10 @@ def _validate_action_item_payload(data: dict, partial: bool = False) -> tuple[di
             raw_deadline = 'TBD'
         if not isinstance(raw_deadline, str):
             return None, 'Deadline must be a string.'
-        cleaned['deadline'] = (raw_deadline.strip() or 'TBD')[:120]
+        deadline = re.sub(r'[\x00-\x1f\x7f]', ' ', raw_deadline).strip() or 'TBD'
+        if len(deadline) > 120:
+            return None, 'Deadline cannot exceed 120 characters.'
+        cleaned['deadline'] = deadline
 
     if 'is_completed' in data or not partial:
         raw_completed = data.get('is_completed', False)
@@ -214,28 +368,67 @@ def _commit_or_rollback() -> bool:
         return False
 
 
-def _map_groq_error(exc: Exception, operation: str, logger: logging.Logger) -> tuple[str, int]:
-    """Log Groq failures server-side without leaking secrets and return safe client error."""
+def _enrich_action_item_dict(item: ActionItem, meeting_created_at=None) -> dict:
+    payload = item.to_dict()
+    anchor_date = _to_app_date(meeting_created_at or item.created_at)
+    d_status = classify_deadline(
+        item.deadline,
+        is_completed=bool(item.is_completed),
+        anchor_date=anchor_date,
+    )
+    payload['deadline_status'] = d_status
+    payload['is_overdue'] = d_status == 'overdue'
+    return payload
+
+
+def _serialize_meeting_details(meeting: Meeting) -> dict:
+    payload = meeting.to_dict(include_details=True)
+    payload['has_transcript'] = bool(meeting.transcript and meeting.transcript.strip())
+    payload['has_summary'] = bool(meeting.summary and meeting.summary.strip())
+    payload['action_items'] = [
+        _enrich_action_item_dict(item, meeting.created_at)
+        for item in (meeting.action_items or [])
+    ]
+    payload['task_insights'] = compute_task_metrics(
+        meeting.action_items,
+        meeting_created_at=meeting.created_at,
+    )
+    return payload
+
+
+def _map_groq_error(
+    exc: Exception,
+    operation: str,
+    logger: logging.Logger,
+    meeting_id: int | None = None,
+) -> tuple[str, int]:
+    """Log Groq failures server-side with safe context without leaking secrets or transcripts."""
+    ctx = f'meeting_id={meeting_id}' if meeting_id is not None else 'meeting_id=none'
     if isinstance(exc, AuthenticationError):
-        logger.warning('Groq authentication failed during %s', operation)
+        logger.warning('Groq authentication failed during %s (%s)', operation, ctx)
         return 'AI service authentication failed. Please verify GROQ_API_KEY configuration.', 500
     if isinstance(exc, RateLimitError):
-        logger.warning('Groq rate limit hit during %s', operation)
+        logger.warning('Groq rate limit hit during %s (%s)', operation, ctx)
         return 'AI service rate limit exceeded. Please wait a moment and retry.', 429
     if isinstance(exc, APITimeoutError):
-        logger.warning('Groq request timed out during %s', operation)
+        logger.warning('Groq request timed out during %s (%s)', operation, ctx)
         return 'AI service request timed out. Please retry shortly.', 504
     if isinstance(exc, APIConnectionError):
-        logger.warning('Groq connection failed during %s', operation)
+        logger.warning('Groq connection failed during %s (%s)', operation, ctx)
         return 'Unable to reach the AI service. Please check connectivity and retry.', 502
     if isinstance(exc, BadRequestError):
-        logger.warning('Groq rejected request during %s: %s', operation, type(exc).__name__)
+        logger.warning('Groq rejected request during %s (%s): %s', operation, ctx, type(exc).__name__)
         return 'Audio or transcript input could not be processed by the AI service.', 400
     if isinstance(exc, (APIStatusError, GroqError)):
-        logger.error('Groq API error during %s: status=%s', operation, getattr(exc, 'status_code', 'unknown'))
+        logger.error(
+            'Groq API error during %s (%s): status=%s',
+            operation,
+            ctx,
+            getattr(exc, 'status_code', 'unknown'),
+        )
         return 'AI service returned an unexpected error. Please retry.', 502
 
-    logger.exception('Unexpected error during %s', operation)
+    logger.error('Unexpected %s during %s (%s)', type(exc).__name__, operation, ctx)
     return f'An unexpected error occurred during {operation}. Please retry.', 500
 
 
@@ -244,16 +437,42 @@ def create_app(test_config: dict | None = None) -> Flask:
     flask_app = Flask(__name__)
 
     upload_folder = BASE_DIR / 'uploads'
+    db_uri = os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR / 'meetings.db'}")
+    if not db_uri or not db_uri.strip():
+        raise RuntimeError('DATABASE_URL configuration cannot be empty.')
+
+    flask_app.config['DEBUG'] = False
     flask_app.config['UPLOAD_FOLDER'] = str(upload_folder)
     flask_app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES
-    flask_app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
-        'DATABASE_URL',
-        f"sqlite:///{BASE_DIR / 'meetings.db'}",
-    )
+    flask_app.config['SQLALCHEMY_DATABASE_URI'] = db_uri
     flask_app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    flask_app.config['LOG_LEVEL'] = os.getenv('LOG_LEVEL', 'INFO')
+
+    # Rate limit defaults (overridable via env or test_config)
+    flask_app.config['RATELIMIT_STORAGE_URI'] = os.getenv('RATELIMIT_STORAGE_URI', 'memory://')
+    flask_app.config['RATELIMIT_DEFAULT'] = os.getenv('RATE_LIMIT_DEFAULT', '120 per minute')
+    flask_app.config['RATE_LIMIT_UPLOAD'] = os.getenv('RATE_LIMIT_UPLOAD', '15 per minute')
+    flask_app.config['RATE_LIMIT_TRANSCRIBE'] = os.getenv('RATE_LIMIT_TRANSCRIBE', '10 per minute')
+    flask_app.config['RATE_LIMIT_SUMMARIZE'] = os.getenv('RATE_LIMIT_SUMMARIZE', '15 per minute')
+    flask_app.config['RATE_LIMIT_FOLLOWUP_EMAIL'] = os.getenv('RATE_LIMIT_FOLLOWUP_EMAIL', '15 per minute')
 
     if test_config:
         flask_app.config.update(test_config)
+
+    if 'RATELIMIT_ENABLED' not in (test_config or {}):
+        if flask_app.config.get('TESTING'):
+            flask_app.config['RATELIMIT_ENABLED'] = False
+        else:
+            flask_app.config['RATELIMIT_ENABLED'] = _parse_bool_env('RATELIMIT_ENABLED', default=True)
+
+    _configure_logging(flask_app)
+
+    # Validate application timezone cleanly at startup
+    try:
+        get_app_timezone(flask_app.config.get('APP_TIMEZONE'))
+    except ValueError as exc:
+        flask_app.logger.error('Invalid APP_TIMEZONE configuration: %s', exc)
+        raise RuntimeError(str(exc)) from exc
 
     Path(flask_app.config['UPLOAD_FOLDER']).mkdir(parents=True, exist_ok=True)
 
@@ -261,26 +480,48 @@ def create_app(test_config: dict | None = None) -> Flask:
     CORS(
         flask_app,
         resources={r'/api/*': {'origins': cors_origins}},
+        methods=['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+        allow_headers=['Content-Type'],
         expose_headers=['Content-Disposition'],
     )
 
+    app_limiter = Limiter(
+        key_func=get_remote_address,
+        app=flask_app,
+        storage_uri=flask_app.config['RATELIMIT_STORAGE_URI'],
+        default_limits=[flask_app.config['RATELIMIT_DEFAULT']],
+        enabled=bool(flask_app.config.get('RATELIMIT_ENABLED', True)),
+        strategy='fixed-window',
+        headers_enabled=True,
+    )
+    flask_app.config['_LIMITER_REF'] = app_limiter
     db.init_app(flask_app)
     with flask_app.app_context():
         run_schema_migrations()
 
     _register_error_handlers(flask_app)
-    _register_routes(flask_app)
+    _register_routes(flask_app, app_limiter)
 
+    flask_app.logger.info(
+        'Backend initialized (debug=%s, rate_limit=%s, tz=%s)',
+        bool(flask_app.config.get('DEBUG')),
+        bool(flask_app.config.get('RATELIMIT_ENABLED')),
+        flask_app.config.get('APP_TIMEZONE') or os.getenv('APP_TIMEZONE', 'Asia/Kolkata'),
+    )
     return flask_app
 
 
 def _register_error_handlers(flask_app: Flask) -> None:
-    """Register consistent JSON error handlers for HTTP and server errors."""
+    """Register consistent JSON error handlers without exposing internals."""
 
     @flask_app.errorhandler(400)
     def handle_bad_request(err):
         msg = getattr(err, 'description', None) or 'Bad request.'
         return jsonify({'error': msg}), 400
+
+    @flask_app.errorhandler(401)
+    def handle_unauthorized(_err):
+        return jsonify({'error': 'Unauthorized request.'}), 401
 
     @flask_app.errorhandler(404)
     def handle_not_found(_err):
@@ -295,65 +536,118 @@ def _register_error_handlers(flask_app: Flask) -> None:
     def handle_payload_too_large(_err):
         return jsonify({'error': 'File is too large. Maximum supported upload size is 25MB.'}), 413
 
+    @flask_app.errorhandler(415)
+    def handle_unsupported_media_type(err):
+        msg = getattr(err, 'description', None) or 'Unsupported media type.'
+        return jsonify({'error': msg}), 415
+
+    @flask_app.errorhandler(416)
+    def handle_range_not_satisfiable(_err):
+        return jsonify({'error': 'Requested byte range is invalid or unsatisfiable.'}), 416
+
+    @flask_app.errorhandler(422)
+    def handle_unprocessable_entity(err):
+        msg = getattr(err, 'description', None) or 'Validation error.'
+        return jsonify({'error': msg}), 422
+
+    @flask_app.errorhandler(429)
+    def handle_rate_limit_exceeded(_err):
+        flask_app.logger.warning('Rate limit exceeded on endpoint=%s', request.path)
+        return jsonify({'error': 'Too many requests. Please wait before retrying.'}), 429
+
+    @flask_app.errorhandler(502)
+    def handle_bad_gateway(_err):
+        return jsonify({'error': 'Upstream AI service returned an invalid response.'}), 502
+
+    @flask_app.errorhandler(503)
+    def handle_service_unavailable(_err):
+        return jsonify({'error': 'Service temporarily unavailable. Please try again shortly.'}), 503
+
     @flask_app.errorhandler(HTTPException)
     def handle_http_exception(err):
         return jsonify({'error': err.description or 'Request failed.'}), err.code or 500
 
     @flask_app.errorhandler(Exception)
     def handle_unexpected_exception(err):
-        flask_app.logger.exception('Unhandled server exception: %s', type(err).__name__)
+        flask_app.logger.error('Unhandled %s on endpoint=%s', type(err).__name__, request.path)
         return jsonify({'error': 'An internal server error occurred.'}), 500
 
 
-def _register_routes(flask_app: Flask) -> None:
+def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
     """Register REST API endpoints on the Flask application."""
 
     @flask_app.route('/api/health', methods=['GET'])
     def health_check():
-        """Health check endpoint to verify backend status."""
+        """Health check endpoint reporting non-sensitive runtime status."""
         return jsonify({
             'status': 'healthy',
             'service': 'Meeting Summarizer Backend',
             'transcription_engine': 'Groq Whisper API',
             'whisper_model': WHISPER_MODEL,
             'groq_model': SUMMARIZATION_MODEL,
+            'groq_configured': bool(_get_configured_groq_key()),
+            'timezone': os.getenv('APP_TIMEZONE', 'Asia/Kolkata'),
             'max_upload_mb': MAX_UPLOAD_BYTES // (1024 * 1024),
         }), 200
 
     @flask_app.route('/api/upload', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_UPLOAD'])
     def upload_audio():
         """
-        Validate an uploaded audio file (<=25MB, mp3/wav/m4a), store it under a
-        unique server-generated filename, and create a Meeting database record.
+        Validate an uploaded audio file (<=25MB, mp3/wav/m4a extension, MIME type,
+        and magic-byte signature), store it under a safe server filename, and persist Meeting.
         """
         if 'file' not in request.files:
+            flask_app.logger.warning('Upload rejected: missing file part')
             return jsonify({'error': 'No file part in the request.'}), 400
 
         file = request.files['file']
         if not file or not file.filename or not file.filename.strip():
+            flask_app.logger.warning('Upload rejected: empty filename')
             return jsonify({'error': 'No selected file.'}), 400
 
         ext = extract_allowed_extension(file.filename)
         if not ext:
+            flask_app.logger.warning('Upload rejected: unsupported extension')
             return jsonify({
                 'error': f'Unsupported file format. Allowed formats: {", ".join(sorted(ALLOWED_EXTENSIONS))}'
-            }), 400
+            }), 415
 
-        # Validate exact payload byte length before writing to disk or DB
+        if not validate_audio_mimetype(ext, getattr(file, 'mimetype', None)):
+            flask_app.logger.warning('Upload rejected: invalid MIME type for ext=%s', ext)
+            return jsonify({
+                'error': f'Invalid MIME type for .{ext} audio upload.'
+            }), 415
+
         try:
             file.stream.seek(0, os.SEEK_END)
             file_size = file.stream.tell()
             file.stream.seek(0)
         except OSError:
+            flask_app.logger.warning('Upload rejected: unreadable stream')
             return jsonify({'error': 'Unable to read uploaded file stream.'}), 400
 
         if file_size <= 0:
+            flask_app.logger.warning('Upload rejected: empty audio payload')
             return jsonify({'error': 'Uploaded audio file is empty.'}), 400
 
         if file_size > MAX_UPLOAD_BYTES:
+            flask_app.logger.warning('Upload rejected: oversized payload (%s bytes)', file_size)
             return jsonify({
                 'error': 'File is too large. Maximum supported upload size is 25MB.'
             }), 413
+
+        try:
+            header = file.stream.read(64)
+            file.stream.seek(0)
+        except OSError:
+            return jsonify({'error': 'Unable to inspect uploaded file stream.'}), 400
+
+        if not validate_audio_signature(ext, header):
+            flask_app.logger.warning('Upload rejected: signature mismatch for ext=%s', ext)
+            return jsonify({
+                'error': f'File content does not match a valid .{ext} audio signature.'
+            }), 415
 
         display_filename = sanitize_display_filename(file.filename, ext)
         storage_filename = build_storage_filename(display_filename, ext)
@@ -366,7 +660,7 @@ def _register_routes(flask_app: Flask) -> None:
         try:
             file.save(str(saved_path))
         except OSError:
-            flask_app.logger.exception('Failed to write uploaded audio file')
+            flask_app.logger.error('Failed to write uploaded audio file to storage')
             return jsonify({'error': 'Failed to save uploaded audio file.'}), 500
 
         meeting = Meeting(
@@ -385,9 +679,10 @@ def _register_routes(flask_app: Flask) -> None:
                     saved_path.unlink()
                 except OSError:
                     flask_app.logger.warning('Failed to clean up orphaned upload after DB rollback')
-            flask_app.logger.exception('Database error while creating meeting record')
+            flask_app.logger.error('Database error while creating meeting record')
             return jsonify({'error': 'Failed to save meeting record.'}), 500
 
+        flask_app.logger.info('Uploaded audio successfully for meeting_id=%s (%s bytes)', meeting.id, file_size)
         return jsonify({
             'message': 'File successfully uploaded',
             'meeting_id': meeting.id,
@@ -397,14 +692,15 @@ def _register_routes(flask_app: Flask) -> None:
         }), 201
 
     @flask_app.route('/api/transcribe', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_TRANSCRIBE'])
     def transcribe_audio():
         """
         Transcribe an uploaded meeting recording referenced strictly by meeting_id.
         Validates that the stored path remains strictly within UPLOAD_FOLDER.
         """
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({'error': 'Invalid JSON request body.'}), 400
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
 
         meeting_id = _parse_positive_int(data.get('meeting_id'))
         if meeting_id is None:
@@ -418,7 +714,7 @@ def _register_routes(flask_app: Flask) -> None:
         try:
             resolved_path = resolve_upload_path(meeting.file_path, upload_root)
         except ValueError:
-            flask_app.logger.warning('Rejected unsafe file path for meeting_id=%s', meeting_id)
+            flask_app.logger.warning('Rejected unsafe file path on /api/transcribe meeting_id=%s', meeting_id)
             return jsonify({'error': 'Invalid audio file path for this meeting.'}), 400
 
         if not resolved_path.is_file():
@@ -426,6 +722,7 @@ def _register_routes(flask_app: Flask) -> None:
 
         groq_api_key = _get_configured_groq_key()
         if not groq_api_key:
+            flask_app.logger.error('Missing GROQ_API_KEY configuration on /api/transcribe meeting_id=%s', meeting_id)
             meeting.status = 'failed'
             _commit_or_rollback()
             return jsonify({
@@ -453,6 +750,7 @@ def _register_routes(flask_app: Flask) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
+            flask_app.logger.error('Database error setting transcribing state meeting_id=%s', meeting_id)
             return jsonify({'error': 'Database error updating meeting status.'}), 500
 
         try:
@@ -509,7 +807,6 @@ def _register_routes(flask_app: Flask) -> None:
             meeting.duration = float(duration) if duration is not None else None
             meeting.status = 'transcribed'
 
-            # Replace any prior segments atomically so retries never create duplicates
             db.session.execute(
                 db.delete(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting.id)
             )
@@ -529,6 +826,7 @@ def _register_routes(flask_app: Flask) -> None:
 
             db.session.commit()
             db.session.refresh(meeting)
+            flask_app.logger.info('Transcription completed for meeting_id=%s segments=%s', meeting.id, len(meeting.segments))
 
             return jsonify({
                 'message': 'Transcription completed successfully',
@@ -539,38 +837,51 @@ def _register_routes(flask_app: Flask) -> None:
                 'language_probability': 1.0,
                 'duration': duration,
                 'segments': [seg.to_dict() for seg in meeting.segments],
-                'meeting': meeting.to_dict(include_details=True),
+                'meeting': _serialize_meeting_details(meeting),
             }), 200
 
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error saving transcript for meeting_id=%s', meeting_id)
+            flask_app.logger.error('Database error saving transcript for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to save transcription result to database.'}), 500
         except Exception as exc:
             db.session.rollback()
             meeting.status = 'failed'
             _commit_or_rollback()
-            user_msg, status_code = _map_groq_error(exc, 'transcription', flask_app.logger)
+            user_msg, status_code = _map_groq_error(exc, 'transcription', flask_app.logger, meeting_id=meeting_id)
             return jsonify({'error': user_msg}), status_code
 
     @flask_app.route('/api/summarize', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_SUMMARIZE'])
     def summarize_transcript():
         """
         Generate a structured JSON-validated summary for a transcript in the requested
         style (executive, technical, business, academic) using Groq LLM.
         """
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({'error': 'Invalid JSON request body.'}), 400
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        raw_summary_type = data.get('summary_type')
+        if raw_summary_type is not None and not isinstance(raw_summary_type, str):
+            return jsonify({'error': 'summary_type must be a string.'}), 400
 
         try:
-            summary_type = normalize_summary_type(data.get('summary_type'))
+            summary_type = normalize_summary_type(raw_summary_type)
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
 
-        transcript_text = data.get('transcript')
-        raw_meeting_id = data.get('meeting_id')
         replace_action_items = data.get('replace_action_items')
+        if replace_action_items is not None and not isinstance(replace_action_items, bool):
+            return jsonify({'error': 'replace_action_items must be a boolean.'}), 400
+
+        transcript_text = data.get('transcript')
+        if transcript_text is not None and not isinstance(transcript_text, str):
+            return jsonify({'error': 'transcript must be a string.'}), 400
+        if isinstance(transcript_text, str) and len(transcript_text) > MAX_TRANSCRIPT_CHARS:
+            return jsonify({'error': f'Transcript cannot exceed {MAX_TRANSCRIPT_CHARS} characters.'}), 400
+
+        raw_meeting_id = data.get('meeting_id')
         meeting = None
         segments_for_prompt = None
 
@@ -589,8 +900,12 @@ def _register_routes(flask_app: Flask) -> None:
         if not isinstance(transcript_text, str) or not transcript_text.strip():
             return jsonify({'error': 'Transcript text is required for summarization.'}), 400
 
+        if len(transcript_text) > MAX_TRANSCRIPT_CHARS:
+            return jsonify({'error': f'Transcript cannot exceed {MAX_TRANSCRIPT_CHARS} characters.'}), 400
+
         groq_api_key = _get_configured_groq_key()
         if not groq_api_key:
+            flask_app.logger.error('Missing GROQ_API_KEY configuration on /api/summarize')
             return jsonify({
                 'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
             }), 500
@@ -601,6 +916,7 @@ def _register_routes(flask_app: Flask) -> None:
                 db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
+            flask_app.logger.error('Database error setting summarizing status for meeting_id=%s', meeting.id)
             return jsonify({'error': 'Database error updating meeting status.'}), 500
 
         try:
@@ -644,10 +960,7 @@ def _register_routes(flask_app: Flask) -> None:
                     db.select(func.count(ActionItem.id)).where(ActionItem.meeting_id == meeting.id)
                 ).scalar_one()
 
-                should_replace_items = (
-                    existing_items_count == 0
-                    or replace_action_items is True
-                )
+                should_replace_items = existing_items_count == 0 or replace_action_items is True
                 if should_replace_items:
                     db.session.execute(
                         db.delete(ActionItem).where(ActionItem.meeting_id == meeting.id)
@@ -667,6 +980,7 @@ def _register_routes(flask_app: Flask) -> None:
 
                 db.session.commit()
                 db.session.refresh(meeting)
+                flask_app.logger.info('Summary generated for meeting_id=%s style=%s', meeting.id, summary_type)
 
             response_payload = {
                 'message': 'Summary generated successfully',
@@ -676,7 +990,7 @@ def _register_routes(flask_app: Flask) -> None:
                 'structured_data': payload.model_dump(),
                 'model': SUMMARIZATION_MODEL,
                 'action_items': (
-                    [item.to_dict() for item in meeting.action_items]
+                    [_enrich_action_item_dict(item, meeting.created_at) for item in meeting.action_items]
                     if meeting
                     else [
                         {
@@ -687,14 +1001,15 @@ def _register_routes(flask_app: Flask) -> None:
                             'priority': item.priority,
                             'deadline': item.deadline,
                             'is_completed': False,
+                            'deadline_status': classify_deadline(item.deadline, is_completed=False),
+                            'is_overdue': classify_deadline(item.deadline, is_completed=False) == 'overdue',
                         }
                         for idx, item in enumerate(payload.action_items)
                     ]
                 ),
             }
             if meeting:
-                meeting_dict = meeting.to_dict(include_details=True)
-                meeting_dict['task_insights'] = compute_task_metrics(meeting.action_items)
+                meeting_dict = _serialize_meeting_details(meeting)
                 response_payload['meeting'] = meeting_dict
                 response_payload['task_insights'] = meeting_dict['task_insights']
 
@@ -702,42 +1017,59 @@ def _register_routes(flask_app: Flask) -> None:
 
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error saving summary')
+            flask_app.logger.error('Database error saving summary (meeting_id=%s)', meeting.id if meeting else None)
             return jsonify({'error': 'Failed to save summary to database.'}), 500
         except Exception as exc:
             db.session.rollback()
             if meeting:
-                # Preserve prior status cleanly if transcript or summary already existed
                 meeting.status = 'completed' if meeting.summary else ('transcribed' if meeting.transcript else 'failed')
                 _commit_or_rollback()
-            user_msg, status_code = _map_groq_error(exc, 'summarization', flask_app.logger)
+            user_msg, status_code = _map_groq_error(
+                exc,
+                'summarization',
+                flask_app.logger,
+                meeting_id=meeting.id if meeting else None,
+            )
             return jsonify({'error': user_msg}), status_code
 
     @flask_app.route('/api/meetings', methods=['GET'])
     def list_meetings():
-        """Retrieve list of all meetings recorded in the SQLite database with task insights."""
-        stmt = (
-            db.select(Meeting)
-            .options(selectinload(Meeting.action_items))
-            .order_by(Meeting.created_at.desc())
-        )
-        meetings = db.session.execute(stmt).scalars().all()
-        results = []
-        for meeting in meetings:
-            item = meeting.to_dict()
-            item['task_insights'] = compute_task_metrics(meeting.action_items)
-            results.append(item)
-        return jsonify(results), 200
+        """Retrieve paginated lightweight meeting history metadata with task insights."""
+        try:
+            page, per_page = parse_pagination_params(
+                request.args,
+                default_per_page=DEFAULT_MEETINGS_PER_PAGE,
+                max_per_page=MAX_PAGE_SIZE,
+            )
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
 
-    @flask_app.route('/api/meetings/<int:meeting_id>', methods=['GET'])
-    def get_meeting(meeting_id: int):
-        """Retrieve complete details (including segments, summaries, action items, and insights) for a meeting."""
-        meeting = db.session.get(Meeting, meeting_id)
+        try:
+            payload = list_paginated_meetings(page=page, per_page=per_page)
+            return jsonify(payload), 200
+        except SQLAlchemyError:
+            flask_app.logger.error('Database error listing paginated meetings')
+            return jsonify({'error': 'Failed to load meeting history.'}), 500
+
+    @flask_app.route('/api/meetings/<raw_meeting_id>', methods=['GET'])
+    def get_meeting(raw_meeting_id: str):
+        """Retrieve complete meeting details with eager-loaded segments, summaries, and action items."""
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(
+                selectinload(Meeting.segments),
+                selectinload(Meeting.action_items),
+                selectinload(Meeting.summaries),
+            )
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
-        payload = meeting.to_dict(include_details=True)
-        payload['task_insights'] = compute_task_metrics(meeting.action_items)
-        return jsonify(payload), 200
+        return jsonify(_serialize_meeting_details(meeting)), 200
 
     @flask_app.route('/api/analytics', methods=['GET'])
     def get_analytics():
@@ -746,12 +1078,12 @@ def _register_routes(flask_app: Flask) -> None:
             payload = build_analytics_payload()
             return jsonify(payload), 200
         except SQLAlchemyError:
-            flask_app.logger.exception('Database error computing analytics')
+            flask_app.logger.error('Database error computing analytics')
             return jsonify({'error': 'Failed to compute meeting analytics.'}), 500
 
     @flask_app.route('/api/action-items', methods=['GET'])
     def list_global_action_items():
-        """Retrieve action items across all meetings with filtering and search."""
+        """Retrieve paginated action items across all meetings with filtering and search."""
         status = (request.args.get('status') or 'all').strip().lower()
         priority = (request.args.get('priority') or 'all').strip().lower()
         assignee = (request.args.get('assignee') or 'all').strip()
@@ -765,15 +1097,25 @@ def _register_routes(flask_app: Flask) -> None:
             return jsonify({'error': f"Invalid priority filter '{priority}'. Allowed: all, low, medium, high."}), 400
         if deadline not in ALLOWED_DEADLINE_FILTERS:
             return jsonify({'error': f"Invalid deadline filter '{deadline}'. Allowed: all, overdue, due_today, upcoming."}), 400
+        if len(search_query) > MAX_SEARCH_QUERY_CHARS:
+            return jsonify({'error': f'Search query cannot exceed {MAX_SEARCH_QUERY_CHARS} characters.'}), 400
+        if len(assignee) > 120:
+            return jsonify({'error': 'Assignee filter cannot exceed 120 characters.'}), 400
 
         meeting_id = None
         if raw_meeting_id not in (None, ''):
-            try:
-                meeting_id = int(raw_meeting_id)
-                if meeting_id <= 0:
-                    raise ValueError
-            except ValueError:
+            meeting_id = _parse_positive_route_id(raw_meeting_id)
+            if meeting_id is None:
                 return jsonify({'error': 'meeting_id must be a positive integer.'}), 400
+
+        try:
+            page, per_page = parse_pagination_params(
+                request.args,
+                default_per_page=DEFAULT_ACTION_ITEMS_PER_PAGE,
+                max_per_page=MAX_PAGE_SIZE,
+            )
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
 
         try:
             payload = query_global_action_items(
@@ -783,15 +1125,21 @@ def _register_routes(flask_app: Flask) -> None:
                 deadline=deadline,
                 search_query=search_query,
                 meeting_id=meeting_id,
+                page=page,
+                per_page=per_page,
             )
             return jsonify(payload), 200
         except SQLAlchemyError:
-            flask_app.logger.exception('Database error listing global action items')
+            flask_app.logger.error('Database error listing global action items')
             return jsonify({'error': 'Failed to load action items.'}), 500
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/audio', methods=['GET'])
-    def stream_meeting_audio(meeting_id: int):
-        """Safely stream stored meeting audio with Range-request support for seeking."""
+    @flask_app.route('/api/meetings/<raw_meeting_id>/audio', methods=['GET'])
+    def stream_meeting_audio(raw_meeting_id: str):
+        """Safely stream stored meeting audio with validated Range-request support for seeking."""
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
         meeting = db.session.get(Meeting, meeting_id)
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
@@ -800,30 +1148,55 @@ def _register_routes(flask_app: Flask) -> None:
         try:
             resolved_path = resolve_upload_path(meeting.file_path, upload_root)
         except ValueError:
+            flask_app.logger.warning('Rejected unsafe audio stream path for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Invalid audio file path for this meeting.'}), 400
 
         if not resolved_path.is_file():
             return jsonify({'error': 'Audio file for this meeting was not found on server.'}), 404
 
+        file_size = resolved_path.stat().st_size
+        range_header = request.headers.get('Range')
+        if range_header is not None and not _validate_range_header(range_header, file_size):
+            flask_app.logger.warning('Invalid Range header on audio stream meeting_id=%s', meeting_id)
+            return Response(
+                json.dumps({'error': 'Requested byte range is invalid or unsatisfiable.'}),
+                status=416,
+                mimetype='application/json',
+                headers={'Content-Range': f'bytes */{file_size}'},
+            )
+
+        ext = resolved_path.suffix.lower().lstrip('.')
         mimetype = AUDIO_MIMETYPES.get(resolved_path.suffix.lower(), 'application/octet-stream')
-        return send_file(
+        safe_inline_name = build_export_filename(meeting.filename, 'audio', ext or 'bin')
+
+        response = send_file(
             resolved_path,
             mimetype=mimetype,
             conditional=True,
             as_attachment=False,
         )
+        response.headers['Content-Disposition'] = f'inline; filename="{safe_inline_name}"'
+        response.headers['Accept-Ranges'] = 'bytes'
+        return response
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/action-items', methods=['POST'])
-    def create_action_item(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/action-items', methods=['POST'])
+    def create_action_item(raw_meeting_id: str):
         """Create a new manual action item for a meeting."""
-        meeting = db.session.get(Meeting, meeting_id)
-        if not meeting:
-            return jsonify({'error': 'Meeting not found.'}), 404
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
 
-        data = request.get_json(silent=True)
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
         cleaned, err_msg = _validate_action_item_payload(data, partial=False)
         if err_msg:
             return jsonify({'error': err_msg}), 400
+
+        meeting = db.session.get(Meeting, meeting_id)
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
 
         max_order = db.session.execute(
             db.select(func.coalesce(func.max(ActionItem.item_order), -1)).where(
@@ -845,25 +1218,30 @@ def _register_routes(flask_app: Flask) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error creating action item for meeting_id=%s', meeting_id)
+            flask_app.logger.error('Database error creating action item for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to create action item.'}), 500
 
         db.session.refresh(meeting)
-        item_payload = item.to_dict()
-        d_status = classify_deadline(item.deadline, is_completed=bool(item.is_completed))
-        item_payload['deadline_status'] = d_status
-        item_payload['is_overdue'] = d_status == 'overdue'
+        item_payload = _enrich_action_item_dict(item, meeting.created_at)
 
         return jsonify({
             'message': 'Action item created successfully',
             'action_item': item_payload,
-            'task_insights': compute_task_metrics(meeting.action_items),
+            'task_insights': compute_task_metrics(meeting.action_items, meeting_created_at=meeting.created_at),
         }), 201
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/action-items/<int:item_id>', methods=['PATCH'])
-    def update_action_item(meeting_id: int, item_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/action-items/<raw_item_id>', methods=['PATCH'])
+    def update_action_item(raw_meeting_id: str, raw_item_id: str):
         """Update fields or completion status for a meeting's action item."""
-        data = request.get_json(silent=True)
+        meeting_id = _parse_positive_route_id(raw_meeting_id, 'meeting_id')
+        item_id = _parse_positive_route_id(raw_item_id, 'item_id')
+        if meeting_id is None or item_id is None:
+            return jsonify({'error': 'Valid positive integer meeting_id and item_id are required.'}), 400
+
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
         cleaned, err_msg = _validate_action_item_payload(data, partial=True)
         if err_msg:
             return jsonify({'error': err_msg}), 400
@@ -889,24 +1267,26 @@ def _register_routes(flask_app: Flask) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error updating action_item=%s', item_id)
+            flask_app.logger.error('Database error updating action_item=%s', item_id)
             return jsonify({'error': 'Failed to update action item.'}), 500
 
         db.session.refresh(meeting)
-        item_payload = item.to_dict()
-        d_status = classify_deadline(item.deadline, is_completed=bool(item.is_completed))
-        item_payload['deadline_status'] = d_status
-        item_payload['is_overdue'] = d_status == 'overdue'
+        item_payload = _enrich_action_item_dict(item, meeting.created_at)
 
         return jsonify({
             'message': 'Action item updated successfully',
             'action_item': item_payload,
-            'task_insights': compute_task_metrics(meeting.action_items),
+            'task_insights': compute_task_metrics(meeting.action_items, meeting_created_at=meeting.created_at),
         }), 200
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/action-items/<int:item_id>', methods=['DELETE'])
-    def delete_action_item(meeting_id: int, item_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/action-items/<raw_item_id>', methods=['DELETE'])
+    def delete_action_item(raw_meeting_id: str, raw_item_id: str):
         """Delete an action item belonging to the specified meeting."""
+        meeting_id = _parse_positive_route_id(raw_meeting_id, 'meeting_id')
+        item_id = _parse_positive_route_id(raw_item_id, 'item_id')
+        if meeting_id is None or item_id is None:
+            return jsonify({'error': 'Valid positive integer meeting_id and item_id are required.'}), 400
+
         meeting = db.session.get(Meeting, meeting_id)
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
@@ -926,19 +1306,27 @@ def _register_routes(flask_app: Flask) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error deleting action_item=%s', item_id)
+            flask_app.logger.error('Database error deleting action_item=%s', item_id)
             return jsonify({'error': 'Failed to delete action item.'}), 500
 
         db.session.refresh(meeting)
         return jsonify({
             'message': 'Action item deleted successfully',
-            'task_insights': compute_task_metrics(meeting.action_items),
+            'task_insights': compute_task_metrics(meeting.action_items, meeting_created_at=meeting.created_at),
         }), 200
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/export/pdf', methods=['GET'])
-    def export_meeting_pdf(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/export/pdf', methods=['GET'])
+    def export_meeting_pdf(raw_meeting_id: str):
         """Export a meeting summary and action items as a formatted PDF document."""
-        meeting = db.session.get(Meeting, meeting_id)
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(selectinload(Meeting.summaries), selectinload(Meeting.action_items))
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
@@ -948,7 +1336,7 @@ def _register_routes(flask_app: Flask) -> None:
         except ExportDataError as exc:
             return jsonify({'error': str(exc)}), exc.status_code
         except Exception:
-            flask_app.logger.exception('Failed to generate PDF export for meeting_id=%s', meeting_id)
+            flask_app.logger.error('Failed to generate PDF export for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to generate PDF export.'}), 500
 
         return Response(
@@ -960,10 +1348,18 @@ def _register_routes(flask_app: Flask) -> None:
             },
         )
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/export/docx', methods=['GET'])
-    def export_meeting_docx(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/export/docx', methods=['GET'])
+    def export_meeting_docx(raw_meeting_id: str):
         """Export a meeting summary and action items as an editable Word (.docx) document."""
-        meeting = db.session.get(Meeting, meeting_id)
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(selectinload(Meeting.summaries), selectinload(Meeting.action_items))
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
@@ -973,7 +1369,7 @@ def _register_routes(flask_app: Flask) -> None:
         except ExportDataError as exc:
             return jsonify({'error': str(exc)}), exc.status_code
         except Exception:
-            flask_app.logger.exception('Failed to generate DOCX export for meeting_id=%s', meeting_id)
+            flask_app.logger.error('Failed to generate DOCX export for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to generate DOCX export.'}), 500
 
         return Response(
@@ -985,10 +1381,18 @@ def _register_routes(flask_app: Flask) -> None:
             },
         )
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/export/csv', methods=['GET'])
-    def export_meeting_csv(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/export/csv', methods=['GET'])
+    def export_meeting_csv(raw_meeting_id: str):
         """Export action items belonging strictly to this meeting as UTF-8 BOM CSV."""
-        meeting = db.session.get(Meeting, meeting_id)
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(selectinload(Meeting.action_items))
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
@@ -997,7 +1401,7 @@ def _register_routes(flask_app: Flask) -> None:
         except ExportDataError as exc:
             return jsonify({'error': str(exc)}), exc.status_code
         except Exception:
-            flask_app.logger.exception('Failed to generate CSV export for meeting_id=%s', meeting_id)
+            flask_app.logger.error('Failed to generate CSV export for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to generate CSV export.'}), 500
 
         return Response(
@@ -1009,20 +1413,35 @@ def _register_routes(flask_app: Flask) -> None:
             },
         )
 
-    @flask_app.route('/api/meetings/<int:meeting_id>/follow-up-email', methods=['POST'])
-    def generate_meeting_followup_email(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>/follow-up-email', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_FOLLOWUP_EMAIL'])
+    def generate_meeting_followup_email(raw_meeting_id: str):
         """Generate a grounded, structured follow-up email draft using Groq LLM."""
-        meeting = db.session.get(Meeting, meeting_id)
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        data, json_err = _parse_json_dict(allow_empty=True)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(
+                selectinload(Meeting.summaries),
+                selectinload(Meeting.action_items),
+                selectinload(Meeting.segments),
+            )
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
-        data = request.get_json(silent=True)
-        if data is None:
-            data = {}
-        elif not isinstance(data, dict):
-            return jsonify({'error': 'Invalid JSON request body.'}), 400
+        raw_type = data.get('summary_type')
+        if raw_type is not None and not isinstance(raw_type, str):
+            return jsonify({'error': 'summary_type must be a string.'}), 400
 
-        requested_type = data.get('summary_type') or meeting.summary_type or 'executive'
+        requested_type = raw_type or meeting.summary_type or 'executive'
         try:
             resolved = resolve_meeting_summary_data(meeting, requested_type)
         except ExportDataError as exc:
@@ -1030,6 +1449,7 @@ def _register_routes(flask_app: Flask) -> None:
 
         groq_api_key = _get_configured_groq_key()
         if not groq_api_key:
+            flask_app.logger.error('Missing GROQ_API_KEY configuration on /api/follow-up-email meeting_id=%s', meeting_id)
             return jsonify({
                 'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
             }), 500
@@ -1044,6 +1464,11 @@ def _register_routes(flask_app: Flask) -> None:
                 segments=[seg.to_dict() for seg in meeting.segments],
                 summary_type=resolved['summary_type'],
             )
+            flask_app.logger.info(
+                'Follow-up email generated for meeting_id=%s style=%s',
+                meeting.id,
+                resolved['summary_type'],
+            )
             return jsonify({
                 'message': 'Follow-up email generated successfully',
                 'meeting_id': meeting.id,
@@ -1054,12 +1479,21 @@ def _register_routes(flask_app: Flask) -> None:
                 'email_body': email_body,
             }), 200
         except Exception as exc:
-            user_msg, status_code = _map_groq_error(exc, 'follow-up email generation', flask_app.logger)
+            user_msg, status_code = _map_groq_error(
+                exc,
+                'follow-up email generation',
+                flask_app.logger,
+                meeting_id=meeting_id,
+            )
             return jsonify({'error': user_msg}), status_code
 
-    @flask_app.route('/api/meetings/<int:meeting_id>', methods=['DELETE'])
-    def delete_meeting(meeting_id: int):
+    @flask_app.route('/api/meetings/<raw_meeting_id>', methods=['DELETE'])
+    def delete_meeting(raw_meeting_id: str):
         """Delete a meeting record and its associated audio file if safely inside uploads."""
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
         meeting = db.session.get(Meeting, meeting_id)
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
@@ -1079,7 +1513,7 @@ def _register_routes(flask_app: Flask) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
-            flask_app.logger.exception('Database error deleting meeting_id=%s', meeting_id)
+            flask_app.logger.error('Database error deleting meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to delete meeting record.'}), 500
 
         if file_to_delete is not None:
@@ -1088,6 +1522,7 @@ def _register_routes(flask_app: Flask) -> None:
             except OSError:
                 flask_app.logger.warning('Failed to remove audio file for deleted meeting_id=%s', meeting_id)
 
+        flask_app.logger.info('Deleted meeting_id=%s', meeting_id)
         return jsonify({'message': f'Meeting {meeting_id} deleted successfully'}), 200
 
 

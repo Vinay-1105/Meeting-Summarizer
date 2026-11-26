@@ -57,10 +57,35 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
             db.engine.dispose()
         self.temp_dir.cleanup()
 
-    def _upload_sample(self, filename='sample.mp3', content=b'fake-mp3-audio-bytes'):
+    def _upload_sample(self, filename='sample.mp3', content=None, mimetype=None, raw_bytes=False):
+        if content is None:
+            ext = Path(filename).suffix.lower()
+            if ext == '.wav':
+                payload = b'RIFF\x24\x00\x00\x00WAVEfmt mock-wav-audio'
+            elif ext == '.m4a':
+                payload = b'\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00mock-m4a-audio'
+            else:
+                payload = b'ID3\x04\x00\x00\x00\x00\x00\x00mock-mp3-audio'
+        elif raw_bytes:
+            payload = content
+        else:
+            ext = Path(filename).suffix.lower()
+            if ext == '.wav' and not (len(content) >= 12 and content[:4] == b'RIFF' and content[8:12] == b'WAVE'):
+                payload = b'RIFF\x24\x00\x00\x00WAVE' + content
+            elif ext == '.m4a' and not (len(content) >= 12 and content[4:8] == b'ftyp'):
+                payload = b'\x00\x00\x00\x18ftypM4A ' + content
+            elif ext == '.mp3' and not (
+                content.startswith(b'ID3')
+                or (len(content) >= 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0)
+            ):
+                payload = b'ID3\x04\x00\x00\x00\x00\x00\x00' + content
+            else:
+                payload = content
+
+        file_tuple = (io.BytesIO(payload), filename, mimetype) if mimetype else (io.BytesIO(payload), filename)
         return self.client.post(
             '/api/upload',
-            data={'file': (io.BytesIO(content), filename)},
+            data={'file': file_tuple},
             content_type='multipart/form-data',
         )
 
@@ -70,12 +95,12 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertIn('error', res.get_json())
 
-        # Unsupported extension
-        res = self._upload_sample('notes.txt', b'plain text')
-        self.assertEqual(res.status_code, 400)
+        # Unsupported extension -> 415 Unsupported Media Type
+        res = self._upload_sample('notes.txt', b'plain text', raw_bytes=True)
+        self.assertEqual(res.status_code, 415)
 
-        # Empty 0-byte audio
-        res = self._upload_sample('empty.mp3', b'')
+        # Empty 0-byte audio -> 400 Bad Request
+        res = self._upload_sample('empty.mp3', b'', raw_bytes=True)
         self.assertEqual(res.status_code, 400)
 
         # Verify no orphaned files or DB records were created
@@ -84,8 +109,8 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
             self.assertEqual(db.session.query(Meeting).count(), 0)
 
     def test_oversized_upload_returns_413_json_without_orphans(self):
-        oversized = b'a' * (25 * 1024 * 1024 + 1)
-        res = self._upload_sample('too_big.mp3', oversized)
+        oversized = b'ID3' + (b'a' * (25 * 1024 * 1024 + 1))
+        res = self._upload_sample('too_big.mp3', oversized, raw_bytes=True)
         self.assertEqual(res.status_code, 413)
         data = res.get_json()
         self.assertIsNotNone(data)
@@ -255,7 +280,13 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         # List and get
         list_res = self.client.get('/api/meetings')
         self.assertEqual(list_res.status_code, 200)
-        self.assertEqual(len(list_res.get_json()), 1)
+        list_payload = list_res.get_json()
+        self.assertEqual(list_payload['total'], 1)
+        self.assertEqual(len(list_payload['items']), 1)
+        self.assertNotIn('transcript', list_payload['items'][0])
+        self.assertNotIn('summary', list_payload['items'][0])
+        self.assertTrue(list_payload['items'][0]['has_transcript'])
+        self.assertTrue(list_payload['items'][0]['has_summary'])
 
         get_res = self.client.get(f'/api/meetings/{meeting_id}')
         self.assertEqual(get_res.status_code, 200)
@@ -281,8 +312,10 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         res_bad = self.client.get('/api/health', headers={'Origin': 'https://evil.example.com'})
         self.assertIsNone(res_bad.headers.get('Access-Control-Allow-Origin'))
 
-        # Debug mode controlled by environment
+        # Debug mode controlled strictly by FLASK_DEBUG (disabled by default even in development)
         with patch.dict(os.environ, {'FLASK_ENV': 'production'}, clear=True):
+            self.assertFalse(backend_app._is_debug_mode())
+        with patch.dict(os.environ, {'FLASK_ENV': 'development'}, clear=True):
             self.assertFalse(backend_app._is_debug_mode())
         with patch.dict(os.environ, {'FLASK_ENV': 'development', 'FLASK_DEBUG': 'false'}, clear=True):
             self.assertFalse(backend_app._is_debug_mode())
@@ -1276,6 +1309,270 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(analytics_after['summary']['completed_action_items'], 2)
         self.assertEqual(analytics_after['summary']['overdue_action_items'], 0)
         self.assertEqual(analytics_after['summary']['completion_percentage'], 50.0)
+
+    def test_security_signatures_mimes_ids_malformed_json_range_and_no_leakage(self):
+        # 1. File signature and MIME validation rejects disguised payloads with HTTP 415
+        bad_sig = self._upload_sample('spoofed.mp3', b'#!/bin/bash\nrm -rf /', raw_bytes=True)
+        self.assertEqual(bad_sig.status_code, 415)
+        self.assertIn('signature', bad_sig.get_json()['error'].lower())
+
+        bad_wav = self._upload_sample('spoofed.wav', b'<html>not wav</html>', raw_bytes=True)
+        self.assertEqual(bad_wav.status_code, 415)
+
+        bad_m4a = self._upload_sample('spoofed.m4a', b'%PDF-1.4 fake pdf', raw_bytes=True)
+        self.assertEqual(bad_m4a.status_code, 415)
+
+        bad_mime = self._upload_sample('wrong_mime.mp3', b'ID3\x04\x00\x00mock', mimetype='text/plain', raw_bytes=True)
+        self.assertEqual(bad_mime.status_code, 415)
+
+        # Valid raw MPEG sync MP3 (0xFF 0xFB), WAV, and M4A signatures succeed
+        ok_sync_mp3 = self._upload_sample('sync_frame.mp3', b'\xff\xfb\x90\x00frame-data', raw_bytes=True)
+        self.assertEqual(ok_sync_mp3.status_code, 201)
+        ok_m4a = self._upload_sample('valid.m4a', mimetype='audio/mp4')
+        self.assertEqual(ok_m4a.status_code, 201)
+        meeting_id = ok_sync_mp3.get_json()['meeting_id']
+
+        # 2. Invalid IDs return clean 400 JSON
+        for method, bad_url in [
+            ('GET', '/api/meetings/0'),
+            ('GET', '/api/meetings/-5'),
+            ('GET', '/api/meetings/abc'),
+            ('GET', '/api/meetings/abc/audio'),
+            ('PATCH', '/api/meetings/1/action-items/0'),
+            ('DELETE', '/api/meetings/1/action-items/xyz'),
+            ('GET', '/api/meetings/abc/export/pdf'),
+            ('POST', '/api/meetings/0/follow-up-email'),
+        ]:
+            if method == 'GET':
+                resp = self.client.get(bad_url)
+            elif method == 'PATCH':
+                resp = self.client.patch(bad_url, json={'is_completed': True})
+            elif method == 'DELETE':
+                resp = self.client.delete(bad_url)
+            else:
+                resp = self.client.post(bad_url, json={})
+            self.assertEqual(resp.status_code, 400, f'Expected 400 for {method} {bad_url}, got {resp.status_code}')
+            self.assertIn('error', resp.get_json())
+
+        # 3. Malformed JSON and invalid types/lengths/unknown keys return 400 JSON
+        for endpoint in [
+            '/api/transcribe',
+            '/api/summarize',
+            f'/api/meetings/{meeting_id}/action-items',
+            f'/api/meetings/{meeting_id}/follow-up-email',
+        ]:
+            malformed = self.client.post(endpoint, data='{not-valid-json', content_type='application/json')
+            self.assertEqual(malformed.status_code, 400)
+            self.assertIn('error', malformed.get_json())
+
+        too_long_assignee = self.client.post(
+            f'/api/meetings/{meeting_id}/action-items',
+            json={'description': 'Valid task', 'assignee': 'A' * 121},
+        )
+        self.assertEqual(too_long_assignee.status_code, 400)
+
+        unknown_key_resp = self.client.post(
+            f'/api/meetings/{meeting_id}/action-items',
+            json={'description': 'Valid task', 'meeting_id': 999},
+        )
+        self.assertEqual(unknown_key_resp.status_code, 400)
+
+        # 4. Unsafe filenames rejected or stripped cleanly on upload storage & export headers
+        header_truncated = self._upload_sample('..\\..\\evil";name.mp3')
+        self.assertEqual(header_truncated.status_code, 415)
+
+        unsafe_up = self._upload_sample('..\\..\\evil;name.mp3')
+        self.assertEqual(unsafe_up.status_code, 201)
+        unsafe_data = unsafe_up.get_json()
+        self.assertNotIn('..', unsafe_data['saved_filename'])
+        self.assertNotIn(';', unsafe_data['saved_filename'])
+        self.assertNotIn('"', unsafe_data['saved_filename'])
+        self.assertEqual(unsafe_data['filename'], 'evil;name.mp3')
+        safe_cd = export_service.build_export_filename('..\\..\\evil";\r\nname.mp3', 'executive_summary', 'pdf')
+        self.assertNotIn('..', safe_cd)
+        self.assertNotIn('"', safe_cd)
+        self.assertNotIn('\r', safe_cd)
+        self.assertNotIn('\n', safe_cd)
+
+        # 5. Invalid Range requests return 416 JSON with Content-Range
+        for bad_range in ['bytes=99999-100000', 'bytes=5-2', 'bytes=abc-def', 'items=0-3']:
+            r_res = self.client.get(f'/api/meetings/{meeting_id}/audio', headers={'Range': bad_range})
+            self.assertEqual(r_res.status_code, 416)
+            self.assertIn('error', r_res.get_json())
+            self.assertIn('Content-Range', r_res.headers)
+            r_res.close()
+
+        # 6. Internal errors do not leak tracebacks, paths, or secrets
+        with patch.object(backend_app, 'build_analytics_payload', side_effect=backend_app.SQLAlchemyError('secret C:\\db\\path')):
+            err_res = self.client.get('/api/analytics')
+            self.assertEqual(err_res.status_code, 500)
+            body_text = err_res.get_data(as_text=True)
+            self.assertNotIn('Traceback', body_text)
+            self.assertNotIn('C:\\db\\path', body_text)
+
+    def test_rate_limiting_returns_429_json(self):
+        limited_app = backend_app.create_app({
+            'TESTING': True,
+            'UPLOAD_FOLDER': str(self.upload_dir),
+            'SQLALCHEMY_DATABASE_URI': f'sqlite:///{self.db_path}',
+            'RATELIMIT_ENABLED': True,
+            'RATE_LIMIT_TRANSCRIBE': '2 per minute',
+        })
+        try:
+            client = limited_app.test_client()
+            # 2 calls reach validation (400), 3rd triggers 429 Too Many Requests
+            self.assertEqual(client.post('/api/transcribe', json={'meeting_id': 'bad'}).status_code, 400)
+            self.assertEqual(client.post('/api/transcribe', json={'meeting_id': 'bad'}).status_code, 400)
+            blocked = client.post('/api/transcribe', json={'meeting_id': 'bad'})
+            self.assertEqual(blocked.status_code, 429)
+            self.assertIn('error', blocked.get_json())
+        finally:
+            with limited_app.app_context():
+                db.session.remove()
+                db.engine.dispose()
+
+    def test_deadline_classification_and_asia_kolkata_timezone_boundaries(self):
+        from datetime import date
+
+        # Boundary: 2026-11-26 20:00 UTC == 2026-11-27 01:30 Asia/Kolkata (IST)
+        utc_boundary = datetime(2026, 11, 26, 20, 0, tzinfo=timezone.utc)
+        ist_today = analytics_service.get_app_today(now_utc=utc_boundary, tz_name='Asia/Kolkata')
+        self.assertEqual(ist_today, date(2026, 11, 27))
+
+        # Same UTC timestamp classifies '2026-11-26' as overdue in IST and '2026-11-27' as due_today in IST
+        self.assertEqual(
+            analytics_service.classify_deadline('2026-11-26', now_utc=utc_boundary, tz_name='Asia/Kolkata'),
+            'overdue',
+        )
+        self.assertEqual(
+            analytics_service.classify_deadline('2026-11-27', now_utc=utc_boundary, tz_name='Asia/Kolkata'),
+            'due_today',
+        )
+        self.assertEqual(
+            analytics_service.classify_deadline('2026-11-28', now_utc=utc_boundary, tz_name='Asia/Kolkata'),
+            'upcoming',
+        )
+
+        ref = date(2026, 11, 26)
+        # Today / Yesterday / Tomorrow / EOD / TBD
+        self.assertEqual(analytics_service.classify_deadline('Today', reference_date=ref), 'due_today')
+        self.assertEqual(analytics_service.classify_deadline('EOD', reference_date=ref), 'due_today')
+        self.assertEqual(analytics_service.classify_deadline('End of day', reference_date=ref), 'due_today')
+        self.assertEqual(analytics_service.classify_deadline('Yesterday', reference_date=ref), 'overdue')
+        self.assertEqual(analytics_service.classify_deadline('Tomorrow', reference_date=ref), 'upcoming')
+        self.assertEqual(analytics_service.classify_deadline('TBD', reference_date=ref), 'none')
+
+        # Completed past-due task must NEVER be overdue
+        self.assertEqual(
+            analytics_service.classify_deadline('2026-11-20', is_completed=True, reference_date=ref),
+            'none',
+        )
+        self.assertEqual(
+            analytics_service.classify_deadline('Yesterday', is_completed=True, reference_date=ref),
+            'none',
+        )
+
+        # Unknown deadlines must NOT be classified as upcoming or overdue
+        for unknown in ['Unknown', 'N/A', 'ASAP', 'Soon', 'Unscheduled', 'Whenever possible']:
+            self.assertEqual(analytics_service.classify_deadline(unknown, reference_date=ref), 'none')
+
+        # Ambiguous weekday names do NOT guess dates or classify as upcoming/overdue
+        for weekday in ['Friday', 'Monday', 'Friday 5 PM']:
+            self.assertIsNone(analytics_service.parse_deadline_date(weekday, reference_date=ref))
+            self.assertEqual(analytics_service.classify_deadline(weekday, reference_date=ref), 'none')
+
+        # Anchored 'This week' / 'Next week': active vs expired months later
+        self.assertEqual(
+            analytics_service.classify_deadline('This week', reference_date=ref, anchor_date=date(2026, 11, 25)),
+            'upcoming',
+        )
+        self.assertEqual(
+            analytics_service.classify_deadline('This week', reference_date=ref, anchor_date=date(2026, 8, 22)),
+            'none',
+        )
+        self.assertEqual(
+            analytics_service.classify_deadline('Early next week', reference_date=ref, anchor_date=date(2026, 8, 22)),
+            'none',
+        )
+
+    def test_pagination_lightweight_list_and_db_rollback(self):
+        # Seed 5 meetings with transcripts, summaries, and action items
+        created_ids = []
+        for idx in range(5):
+            mid = self._upload_sample(f'Meeting_{idx}.mp3').get_json()['meeting_id']
+            created_ids.append(mid)
+            with self.flask_app.app_context():
+                m = db.session.get(Meeting, mid)
+                m.transcript = f'Very long transcript payload {idx} ' * 20
+                m.summary = f'## Executive Summary\nLong summary {idx}'
+                m.status = 'completed'
+                db.session.commit()
+
+            for j in range(3):
+                self.client.post(
+                    f'/api/meetings/{mid}/action-items',
+                    json={
+                        'description': f'SearchKey_{idx} Task {j}',
+                        'assignee': 'Mira' if j == 0 else 'Karan',
+                        'priority': 'high' if j == 0 else 'medium',
+                        'deadline': '2020-01-01' if (idx == 0 and j == 0) else '2099-12-31',
+                        'is_completed': False,
+                    },
+                )
+
+        # 1. Paginated /api/meetings omits heavy fields and exposes pagination metadata
+        p1 = self.client.get('/api/meetings?page=1&per_page=2').get_json()
+        self.assertEqual(p1['total'], 5)
+        self.assertEqual(p1['page'], 1)
+        self.assertEqual(p1['per_page'], 2)
+        self.assertEqual(p1['pages'], 3)
+        self.assertTrue(p1['has_next'])
+        self.assertFalse(p1['has_prev'])
+        self.assertEqual(len(p1['items']), 2)
+        self.assertEqual(p1['total_pending_action_items'], 15)
+        for item in p1['items']:
+            self.assertNotIn('transcript', item)
+            self.assertNotIn('summary', item)
+            self.assertTrue(item['has_transcript'])
+            self.assertTrue(item['has_summary'])
+
+        p3 = self.client.get('/api/meetings?page=3&per_page=2').get_json()
+        self.assertEqual(len(p3['items']), 1)
+        self.assertFalse(p3['has_next'])
+        self.assertTrue(p3['has_prev'])
+
+        # Out-of-bounds page size rejected with 400
+        self.assertEqual(self.client.get('/api/meetings?per_page=101').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?page=0').status_code, 400)
+
+        # 2. Paginated /api/action-items with filtering and search
+        tasks_p1 = self.client.get('/api/action-items?priority=medium&page=1&per_page=4').get_json()
+        self.assertEqual(tasks_p1['total_count'], 15)
+        self.assertEqual(tasks_p1['filtered_count'], 10)
+        self.assertEqual(tasks_p1['pages'], 3)
+        self.assertEqual(len(tasks_p1['items']), 4)
+
+        overdue_paginated = self.client.get('/api/action-items?deadline=overdue&page=1&per_page=5').get_json()
+        self.assertEqual(overdue_paginated['filtered_count'], 1)
+        self.assertEqual(overdue_paginated['pages'], 1)
+
+        search_paginated = self.client.get('/api/action-items?q=Meeting_3&page=1&per_page=2').get_json()
+        self.assertEqual(search_paginated['filtered_count'], 3)
+        self.assertEqual(search_paginated['pages'], 2)
+        self.assertEqual(len(search_paginated['items']), 2)
+
+        # 3. Failed DB write rolls back cleanly without corrupting item state
+        target_mid = created_ids[0]
+        target_item_id = self.client.get(f'/api/meetings/{target_mid}').get_json()['action_items'][0]['id']
+        with patch.object(db.session, 'commit', side_effect=backend_app.SQLAlchemyError('simulated lock')):
+            fail_patch = self.client.patch(
+                f'/api/meetings/{target_mid}/action-items/{target_item_id}',
+                json={'description': 'Should Rollback'},
+            )
+            self.assertEqual(fail_patch.status_code, 500)
+
+        after_rollback = self.client.get(f'/api/meetings/{target_mid}').get_json()['action_items'][0]
+        self.assertNotEqual(after_rollback['description'], 'Should Rollback')
 
 
 if __name__ == '__main__':

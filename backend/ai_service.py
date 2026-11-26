@@ -1,9 +1,12 @@
 import json
+import logging
 import re
 from typing import Literal
 
 from groq import Groq, GroqError
 from pydantic import BaseModel, Field, ValidationError, field_validator
+
+logger = logging.getLogger(__name__)
 
 WHISPER_MODEL = 'whisper-large-v3-turbo'
 SUMMARIZATION_MODEL = 'openai/gpt-oss-120b'
@@ -386,6 +389,7 @@ Transcript:
         parsed_dict = _extract_json_object(raw_content)
         payload = StructuredSummaryPayload.model_validate(parsed_dict)
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        logger.warning('Invalid structured summary JSON from model (%s): %s', SUMMARIZATION_MODEL, type(exc).__name__)
         raise GroqError(f'Invalid structured JSON returned by model: {type(exc).__name__}') from exc
 
     payload = apply_spelling_consistency_to_summary(payload, transcript_text)
@@ -574,6 +578,7 @@ Output ONLY valid JSON with all 8 keys present.
         parsed_dict = _extract_json_object(raw_content)
         payload = FollowUpEmailPayload.model_validate(parsed_dict)
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        logger.warning('Invalid follow-up email JSON from model (%s): %s', SUMMARIZATION_MODEL, type(exc).__name__)
         raise GroqError(f'Invalid structured email JSON returned by model: {type(exc).__name__}') from exc
 
     payload = apply_spelling_consistency_to_email(payload, transcript_text)

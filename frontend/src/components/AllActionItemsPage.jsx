@@ -12,6 +12,8 @@ import {
   CheckCircle2,
   RefreshCw,
   ArrowUpRight,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw
 } from 'lucide-react';
 
@@ -30,12 +32,15 @@ const DEADLINE_STATUS_BADGES = {
 export default function AllActionItemsPage({
   items = [],
   totalCount = 0,
+  filteredCount = null,
   assignees = [],
   filters = { status: 'all', priority: 'all', assignee: 'all', deadline: 'all', q: '' },
+  pagination = null,
   isLoading = false,
   error = null,
   onChangeFilters,
   onResetFilters,
+  onPageChange,
   onRefresh,
   onUpdateActionItem,
   onOpenMeeting,
@@ -57,6 +62,12 @@ export default function AllActionItemsPage({
     filters.assignee !== 'all' ||
     filters.deadline !== 'all' ||
     Boolean((filters.q || '').trim());
+
+  const displayedMatchCount = filteredCount !== null && filteredCount !== undefined
+    ? filteredCount
+    : (pagination?.total ?? items.length);
+
+  const showPagination = Boolean(pagination && pagination.pages > 1 && onPageChange);
 
   const setPending = (id, state) => {
     setPendingIds((prev) => {
@@ -133,7 +144,7 @@ export default function AllActionItemsPage({
             <ListChecks className="w-6 h-6 text-coral-400" />
             <span>All Action Items</span>
             <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-              {items.length} of {totalCount}
+              {displayedMatchCount} of {totalCount}
             </span>
           </h1>
           <p className="text-xs sm:text-sm text-slate-400 mt-1">
@@ -255,9 +266,21 @@ export default function AllActionItemsPage({
 
       {/* Feedback & Errors */}
       {(error || localError) && (
-        <div role="alert" className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center space-x-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
-          <span>{localError || error}</span>
+        <div role="alert" className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+            <span>{localError || error}</span>
+          </div>
+          {error && onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="px-3 py-1 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium inline-flex items-center space-x-1 flex-shrink-0"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Retry</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -287,7 +310,7 @@ export default function AllActionItemsPage({
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className={`space-y-3 transition-opacity ${isLoading ? 'opacity-70' : 'opacity-100'}`}>
           {items.map((item) => {
             const isSaving = Boolean(pendingIds[item.id]);
             const isEditing = editingId === item.id;
@@ -458,6 +481,47 @@ export default function AllActionItemsPage({
             );
           })}
         </div>
+      )}
+
+      {/* Pagination Bar */}
+      {showPagination && (
+        <nav
+          aria-label="Action items pagination"
+          className="glass-panel rounded-2xl px-4 py-3 border border-obsidian-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <span className="text-slate-400">
+            Showing <strong className="text-slate-200">{items.length}</strong> of{' '}
+            <strong className="text-slate-200">{pagination.total}</strong> matching action items
+          </span>
+
+          <div className="flex items-center space-x-2">
+            <button
+              type="button"
+              onClick={() => onPageChange(pagination.page - 1)}
+              disabled={!pagination.has_prev || isLoading}
+              aria-label="Previous action items page"
+              className="px-3 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Previous</span>
+            </button>
+
+            <span className="px-2 text-slate-300 font-medium">
+              Page {pagination.page} of {pagination.pages}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => onPageChange(pagination.page + 1)}
+              disabled={!pagination.has_next || isLoading}
+              aria-label="Next action items page"
+              className="px-3 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </nav>
       )}
     </div>
   );

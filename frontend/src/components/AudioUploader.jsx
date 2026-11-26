@@ -14,6 +14,15 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
   const [isUploading, setIsUploading] = useState(false);
   const inputRef = useRef(null);
 
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Revoke previous object URL when replaced or when component unmounts
   useEffect(() => {
     return () => {
@@ -29,6 +38,10 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
     const extension = parts.length > 1 ? parts.pop().toLowerCase() : '';
     if (!ALLOWED_EXTENSIONS.includes(extension)) {
       setError(`Unsupported file format (.${extension || 'unknown'}). Please upload an MP3, WAV, or M4A audio file.`);
+      return false;
+    }
+    if (file.type && file.type !== 'application/octet-stream' && !file.type.startsWith('audio/') && file.type !== 'video/mp4') {
+      setError(`Unsupported file MIME type (${file.type}). Please upload an MP3, WAV, or M4A audio file.`);
       return false;
     }
     if (file.size <= 0) {
@@ -77,7 +90,7 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
   };
 
   const handleUpload = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || isUploading || isProcessing) return;
 
     setIsUploading(true);
     setError(null);
@@ -92,11 +105,15 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
         timeoutMs: 120000,
       });
 
+      if (!isMountedRef.current) return;
       onUploadSuccess(data);
     } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
       setError(err.message || 'Upload failed. Please ensure the backend server is reachable.');
     } finally {
-      setIsUploading(false);
+      if (isMountedRef.current) {
+        setIsUploading(false);
+      }
     }
   };
 

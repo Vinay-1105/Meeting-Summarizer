@@ -301,8 +301,16 @@ test('API_ENDPOINTS generates expected Phase 1C export and email URLs', async ()
     'http://localhost:5000/api/analytics'
   );
   assert.equal(
-    API_ENDPOINTS.globalActionItems({ status: 'pending', priority: 'high', assignee: 'Mira', deadline: 'all', q: 'rate' }),
-    'http://localhost:5000/api/action-items?status=pending&priority=high&assignee=Mira&q=rate'
+    API_ENDPOINTS.globalActionItems({ status: 'pending', priority: 'high', assignee: 'Mira', deadline: 'all', q: 'rate', page: 2, per_page: 15 }),
+    'http://localhost:5000/api/action-items?status=pending&priority=high&assignee=Mira&q=rate&page=2&per_page=15'
+  );
+  assert.equal(
+    API_ENDPOINTS.meetingsList({ page: 1 }),
+    'http://localhost:5000/api/meetings'
+  );
+  assert.equal(
+    API_ENDPOINTS.meetingsList({ page: 3, per_page: 10 }),
+    'http://localhost:5000/api/meetings?page=3&per_page=10'
   );
 });
 
@@ -502,4 +510,85 @@ test('MeetingHistory renders failed status badge and mobile-accessible delete bu
   assert.match(html, /Failed/);
   assert.match(html, /aria-label="Delete मीटिंग\.mp3"/);
   assert.match(html, /opacity-100 sm:opacity-0/);
+});
+
+test('MeetingHistory renders pagination controls, lightweight flags, loading, and retry error state', async () => {
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [],
+      isLoading: true,
+    })
+  );
+  assert.match(loadingHtml, /Loading meeting history\.\.\./);
+
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [],
+      error: 'Network timeout',
+      onRefresh: () => {},
+    })
+  );
+  assert.match(errorHtml, /Network timeout/);
+  assert.match(errorHtml, /Retry/);
+
+  const paginatedHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        {
+          id: 9,
+          filename: 'Lightweight.m4a',
+          status: 'completed',
+          has_transcript: true,
+          has_summary: true,
+          created_at: '2026-11-26T05:00:00Z',
+          task_insights: { total: 2, completed: 1, pending: 1, overdue: 0, completion_percentage: 50.0 },
+        },
+      ],
+      pagination: { page: 2, per_page: 20, total: 35, pages: 3, has_next: true, has_prev: true },
+      onPageChange: () => {},
+      onSelectMeeting: () => {},
+      onDeleteMeeting: () => {},
+    })
+  );
+  assert.match(paginatedHtml, /Summary Ready/);
+  assert.match(paginatedHtml, /\(35\)/);
+  assert.match(paginatedHtml, /Prev/);
+  assert.match(paginatedHtml, /Next/);
+  assert.match(paginatedHtml, /Page .*2.* of .*3/);
+});
+
+test('AllActionItemsPage renders pagination bar and retry option on error', async () => {
+  const AllActionItemsPage = await loadComponent('src/components/AllActionItemsPage.jsx');
+
+  const html = renderToStaticMarkup(
+    React.createElement(AllActionItemsPage, {
+      items: [
+        {
+          id: 1,
+          meeting_id: 2,
+          meeting_title: 'Sync.m4a',
+          description: 'Review security audit',
+          assignee: 'Mira',
+          priority: 'high',
+          deadline: '2026-11-28',
+          deadline_status: 'upcoming',
+          is_completed: false,
+        },
+      ],
+      totalCount: 30,
+      filteredCount: 25,
+      pagination: { page: 2, per_page: 10, total: 25, pages: 3, has_next: true, has_prev: true },
+      error: 'Temporary gateway issue',
+      onPageChange: () => {},
+      onRefresh: () => {},
+    })
+  );
+  assert.match(html, /25 of 30/);
+  assert.match(html, /Showing .*1.* of .*25.* matching action items/);
+  assert.match(html, /Page 2 of 3/);
+  assert.match(html, /Previous/);
+  assert.match(html, /Next/);
+  assert.match(html, /Retry/);
 });

@@ -1,13 +1,21 @@
-const DEFAULT_TIMEOUT_MS = 30000;
+const DEFAULT_TIMEOUT_MS =
+  (typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    Number(import.meta.env.VITE_API_TIMEOUT_MS)) ||
+  30000;
 
 export class ApiError extends Error {
-  constructor(message, { status = 0, data = null, isNetworkError = false, isTimeout = false } = {}) {
+  constructor(
+    message,
+    { status = 0, data = null, isNetworkError = false, isTimeout = false, isAborted = false } = {}
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.data = data;
     this.isNetworkError = isNetworkError;
     this.isTimeout = isTimeout;
+    this.isAborted = isAborted;
   }
 }
 
@@ -38,14 +46,26 @@ export function extractApiErrorMessage(status, data, fallback = 'Request failed'
     }
   }
 
-  if (status === 413) {
-    return 'File is too large. Maximum supported upload size is 25MB.';
+  if (status === 401) {
+    return 'Request is not authorized.';
   }
   if (status === 404) {
     return 'Requested resource was not found.';
   }
+  if (status === 413) {
+    return 'File is too large. Maximum supported upload size is 25MB.';
+  }
+  if (status === 415) {
+    return 'Unsupported media format. Please upload a valid MP3, WAV, or M4A audio file.';
+  }
+  if (status === 422) {
+    return 'Submitted data could not be validated. Please check your inputs.';
+  }
   if (status === 429) {
     return 'Too many requests. Please wait a moment and retry.';
+  }
+  if (status === 502 || status === 503) {
+    return `Server error (HTTP ${status}). Upstream service unavailable, please try again shortly.`;
   }
   if (status === 504) {
     return 'The AI service timed out. Please try again.';
@@ -60,23 +80,31 @@ export function extractApiErrorMessage(status, data, fallback = 'Request failed'
   return fallback;
 }
 
+function attachAbortSignals(externalSignal, controller) {
+  if (!externalSignal) return () => {};
+  if (externalSignal.aborted) {
+    controller.abort();
+    return () => {};
+  }
+  const onExternalAbort = () => controller.abort();
+  externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  return () => externalSignal.removeEventListener('abort', onExternalAbort);
+}
+
 /**
- * Execute a fetch request with timeout, safe JSON/non-JSON parsing, and normalized ApiError throwing.
+ * Execute a fetch request with timeout, caller cancellation separation,
+ * safe JSON/non-JSON parsing, and normalized ApiError throwing.
  */
 export async function apiRequest(url, options = {}) {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options;
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
   const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
 
-  // Merge caller signal if provided
-  if (fetchOptions.signal) {
-    if (fetchOptions.signal.aborted) {
-      clearTimeout(timerId);
-      controller.abort();
-    } else {
-      fetchOptions.signal.addEventListener('abort', () => controller.abort(), { once: true });
-    }
-  }
+  const removeAbortListener = attachAbortSignals(externalSignal, controller);
+  const timerId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   let response;
   try {
@@ -86,8 +114,13 @@ export async function apiRequest(url, options = {}) {
     });
   } catch (err) {
     if (err?.name === 'AbortError') {
-      throw new ApiError('Request timed out. Please check your connection and try again.', {
-        isTimeout: true,
+      if (timedOut) {
+        throw new ApiError('Request timed out. Please check your connection and try again.', {
+          isTimeout: true,
+        });
+      }
+      throw new ApiError('Request was cancelled.', {
+        isAborted: true,
       });
     }
     throw new ApiError('Unable to reach the server. Please ensure the backend service is running.', {
@@ -95,6 +128,7 @@ export async function apiRequest(url, options = {}) {
     });
   } finally {
     clearTimeout(timerId);
+    removeAbortListener();
   }
 
   const { data } = await parseResponseBody(response);
@@ -140,9 +174,15 @@ export function triggerBlobDownload(blob, filename) {
  * Download a binary/text file from an API endpoint while safely mapping JSON/HTML errors.
  */
 export async function apiDownload(url, fallbackFilename, options = {}) {
-  const { timeoutMs = 60000, ...fetchOptions } = options;
+  const { timeoutMs = 60000, signal: externalSignal, ...fetchOptions } = options;
   const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+
+  const removeAbortListener = attachAbortSignals(externalSignal, controller);
+  const timerId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   let response;
   try {
@@ -152,13 +192,17 @@ export async function apiDownload(url, fallbackFilename, options = {}) {
     });
   } catch (err) {
     if (err?.name === 'AbortError') {
-      throw new ApiError('Export request timed out. Please try again.', { isTimeout: true });
+      if (timedOut) {
+        throw new ApiError('Export request timed out. Please try again.', { isTimeout: true });
+      }
+      throw new ApiError('Export request was cancelled.', { isAborted: true });
     }
     throw new ApiError('Unable to reach the server. Please ensure the backend service is running.', {
       isNetworkError: true,
     });
   } finally {
     clearTimeout(timerId);
+    removeAbortListener();
   }
 
   if (!response.ok) {

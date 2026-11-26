@@ -1,5 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { History, Trash2, Clock, ChevronRight, RefreshCw, Sparkles, AudioLines, Inbox, AlertTriangle, X } from 'lucide-react';
+import {
+  History,
+  Trash2,
+  Clock,
+  ChevronRight,
+  ChevronLeft,
+  RefreshCw,
+  Sparkles,
+  AudioLines,
+  Inbox,
+  AlertTriangle,
+  AlertCircle,
+  Loader2,
+  X
+} from 'lucide-react';
 import { formatIST } from '../utils/formatters';
 
 export default function MeetingHistory({
@@ -8,7 +22,10 @@ export default function MeetingHistory({
   activeMeetingId,
   onDeleteMeeting,
   onRefresh,
-  isLoading
+  isLoading = false,
+  error = null,
+  pagination = null,
+  onPageChange,
 }) {
   const [deleteTargetMeeting, setDeleteTargetMeeting] = useState(null);
   const cancelButtonRef = useRef(null);
@@ -44,6 +61,8 @@ export default function MeetingHistory({
     setDeleteTargetMeeting(null);
   };
 
+  const showPagination = Boolean(pagination && pagination.pages > 1 && onPageChange);
+
   return (
     <>
       <div className="glass-panel rounded-3xl p-5 sm:p-6 border border-obsidian-700 flex flex-col shadow-sm">
@@ -54,7 +73,14 @@ export default function MeetingHistory({
               <History className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-100">Meeting History</h3>
+              <h3 className="text-sm font-bold text-slate-100">
+                Meeting History
+                {pagination?.total > 0 && (
+                  <span className="ml-2 text-[11px] font-medium text-slate-400">
+                    ({pagination.total})
+                  </span>
+                )}
+              </h3>
               <p className="text-[11px] text-slate-400">Past discussions & records</p>
             </div>
           </div>
@@ -63,8 +89,9 @@ export default function MeetingHistory({
             <button
               type="button"
               onClick={onRefresh}
+              disabled={isLoading}
               aria-label="Sync meeting list"
-              className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-obsidian-800 border border-transparent hover:border-obsidian-700 transition-all"
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-obsidian-800 border border-transparent hover:border-obsidian-700 transition-all disabled:opacity-50"
               title="Sync meeting list"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-indigo-400' : ''}`} />
@@ -72,9 +99,36 @@ export default function MeetingHistory({
           )}
         </div>
 
+        {/* Inline error with retry */}
+        {error && (
+          <div
+            role="alert"
+            className="mt-3 p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between gap-2"
+          >
+            <div className="flex items-center space-x-2 min-w-0">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+              <span className="truncate">{error}</span>
+            </div>
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[11px] font-medium flex-shrink-0"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
         {/* List Content */}
         <div className="mt-3.5 flex-1 overflow-y-auto space-y-2.5 max-h-[520px] p-1">
-          {meetings.length === 0 ? (
+          {isLoading && meetings.length === 0 ? (
+            <div className="text-center py-12 px-4 flex flex-col items-center space-y-2.5">
+              <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
+              <p className="text-xs font-medium text-slate-300">Loading meeting history...</p>
+            </div>
+          ) : meetings.length === 0 ? (
             <div className="text-center py-12 px-4 flex flex-col items-center">
               <div className="w-12 h-12 rounded-2xl bg-obsidian-850 flex items-center justify-center text-slate-500 border border-obsidian-700 mb-3">
                 <Inbox className="w-6 h-6 text-slate-500" />
@@ -87,6 +141,8 @@ export default function MeetingHistory({
           ) : (
             meetings.map((meeting) => {
               const isSelected = activeMeetingId === meeting.id;
+              const hasSummary = meeting.has_summary ?? Boolean(meeting.summary);
+              const hasTranscript = meeting.has_transcript ?? Boolean(meeting.transcript);
               return (
                 <div
                   key={meeting.id}
@@ -115,20 +171,20 @@ export default function MeetingHistory({
                     <div className="flex items-center justify-between pt-1 w-full gap-2">
                       <div className="flex items-center flex-wrap gap-1.5">
                         <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-medium flex items-center space-x-1 ${
-                          meeting.summary
+                          hasSummary
                             ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                            : meeting.transcript
+                            : hasTranscript
                             ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
                             : meeting.status === 'failed'
                             ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
                             : 'bg-obsidian-800 text-slate-400 border border-obsidian-700'
                         }`}>
-                          {meeting.summary ? (
+                          {hasSummary ? (
                             <>
                               <Sparkles className="w-2.5 h-2.5 text-amber-400" />
                               <span>Summary Ready</span>
                             </>
-                          ) : meeting.transcript ? (
+                          ) : hasTranscript ? (
                             <>
                               <AudioLines className="w-2.5 h-2.5 text-indigo-400" />
                               <span>Transcribed</span>
@@ -171,6 +227,41 @@ export default function MeetingHistory({
             })
           )}
         </div>
+
+        {/* Pagination Controls */}
+        {showPagination && (
+          <nav
+            aria-label="Meeting history pagination"
+            className="mt-3 pt-3 border-t border-obsidian-800 flex items-center justify-between text-xs"
+          >
+            <button
+              type="button"
+              onClick={() => onPageChange(pagination.page - 1)}
+              disabled={!pagination.has_prev || isLoading}
+              aria-label="Previous meetings page"
+              className="px-2.5 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Prev</span>
+            </button>
+
+            <span className="text-[11px] font-medium text-slate-400">
+              Page <strong className="text-slate-200">{pagination.page}</strong> of{' '}
+              <strong className="text-slate-200">{pagination.pages}</strong>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => onPageChange(pagination.page + 1)}
+              disabled={!pagination.has_next || isLoading}
+              aria-label="Next meetings page"
+              className="px-2.5 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </nav>
+        )}
       </div>
 
       {/* Custom Styled Delete Confirmation Modal */}

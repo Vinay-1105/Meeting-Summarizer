@@ -1,9 +1,11 @@
 flask
 flask-cors
+flask-limiter
 groq
 python-dotenv
 flask-sqlalchemy
 pydantic
 reportlab
 python-docx
+tzdata
 gunicorn

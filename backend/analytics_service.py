@@ -1,15 +1,25 @@
+import os
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func
-from sqlalchemy.orm import selectinload
+from sqlalchemy import case, func
 
 from models import ActionItem, Meeting, db
+
+DEFAULT_APP_TIMEZONE = 'Asia/Kolkata'
+_IST_FALLBACK = timezone(timedelta(hours=5, minutes=30), name='Asia/Kolkata')
 
 ALLOWED_STATUS_FILTERS = {'all', 'pending', 'completed'}
 ALLOWED_PRIORITY_FILTERS = {'all', 'low', 'medium', 'high'}
 ALLOWED_DEADLINE_FILTERS = {'all', 'overdue', 'due_today', 'upcoming'}
+
+DEFAULT_MEETINGS_PER_PAGE = 20
+DEFAULT_ACTION_ITEMS_PER_PAGE = 20
+MAX_PAGE_SIZE = 100
 
 DATE_FORMATS = (
     '%Y-%m-%d',
@@ -32,14 +42,7 @@ MONTH_DAY_FORMATS = (
     '%d %B',
 )
 
-UPCOMING_KEYWORDS = (
-    'tomorrow',
-    'next week',
-    'this week',
-    'next sprint',
-    'next month',
-    'early next week',
-    'end of week',
+WEEKDAY_NAMES = (
     'monday',
     'tuesday',
     'wednesday',
@@ -49,22 +52,95 @@ UPCOMING_KEYWORDS = (
     'sunday',
 )
 
+UNKNOWN_DEADLINE_TOKENS = {
+    'tbd',
+    'tba',
+    'none',
+    'n/a',
+    'na',
+    'unscheduled',
+    'unknown',
+    '-',
+    'later',
+    'soon',
+    'asap',
+    'when ready',
+}
 
-def _utc_today() -> date:
-    return datetime.now(timezone.utc).date()
+
+def get_app_timezone(tz_name: str | None = None):
+    """
+    Resolve the application timezone (default Asia/Kolkata).
+    Falls back to fixed UTC+05:30 only if tzdata is missing for Asia/Kolkata.
+    """
+    configured = (tz_name or os.getenv('APP_TIMEZONE') or DEFAULT_APP_TIMEZONE).strip()
+    if not configured:
+        configured = DEFAULT_APP_TIMEZONE
+    try:
+        return ZoneInfo(configured)
+    except ZoneInfoNotFoundError as exc:
+        if configured in {'Asia/Kolkata', 'Asia/Calcutta', 'IST'}:
+            return _IST_FALLBACK
+        raise ValueError(f"Unsupported APP_TIMEZONE '{configured}'.") from exc
 
 
-def parse_deadline_date(deadline_str: str | None, reference_date: date | None = None) -> date | None:
-    """Best-effort parser for explicit calendar dates in deadline strings."""
+def get_app_now(now_utc: datetime | None = None, tz_name: str | None = None) -> datetime:
+    """Return a timezone-aware datetime in the configured application timezone."""
+    tz = get_app_timezone(tz_name)
+    if now_utc is None:
+        aware_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        aware_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        aware_utc = now_utc.astimezone(timezone.utc)
+    return aware_utc.astimezone(tz)
+
+
+def get_app_today(now_utc: datetime | None = None, tz_name: str | None = None) -> date:
+    """Return today's calendar date in the application timezone (Asia/Kolkata by default)."""
+    return get_app_now(now_utc=now_utc, tz_name=tz_name).date()
+
+
+def _to_app_date(dt: datetime | None, tz_name: str | None = None) -> date | None:
+    """Convert a stored UTC datetime (naive or aware) to the application timezone date."""
+    if not dt:
+        return None
+    tz = get_app_timezone(tz_name)
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return aware.astimezone(tz).date()
+
+
+def _to_utc_iso(dt: datetime | None) -> str | None:
+    if not dt:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return f'{dt.isoformat()}Z'
+
+
+def _strip_ordinal_suffixes(text: str) -> str:
+    """Convert ordinals like '26th Nov 2026' -> '26 Nov 2026' without touching ordinary words."""
+    return re.sub(r'\b(\d{1,2})(?:st|nd|rd|th)\b', r'\1', text, flags=re.IGNORECASE)
+
+
+def parse_deadline_date(
+    deadline_str: str | None,
+    reference_date: date | None = None,
+    tz_name: str | None = None,
+) -> date | None:
+    """
+    Parse explicit calendar dates from deadline strings.
+    Never guesses dates from ambiguous weekday names (e.g. 'Friday') or vague text ('This week').
+    """
     if not deadline_str or not isinstance(deadline_str, str):
         return None
     cleaned = re.sub(r'\s+', ' ', deadline_str).strip()
     if not cleaned:
         return None
 
-    ref = reference_date or _utc_today()
+    ref = reference_date or get_app_today(tz_name=tz_name)
 
-    # Check ISO date prefix anywhere in string (e.g., "2026-11-20 5 PM")
+    # Check ISO date anywhere in string (e.g., "2026-11-26 5 PM IST")
     iso_match = re.search(r'\b(\d{4}-\d{2}-\d{2})\b', cleaned)
     if iso_match:
         try:
@@ -72,18 +148,31 @@ def parse_deadline_date(deadline_str: str | None, reference_date: date | None = 
         except ValueError:
             pass
 
-    for fmt in DATE_FORMATS:
-        try:
-            return datetime.strptime(cleaned, fmt).date()
-        except ValueError:
-            continue
+    normalized = _strip_ordinal_suffixes(cleaned)
+    # Remove common trailing time/qualifier clauses only after explicit date matching
+    candidates = [normalized]
+    stripped_tail = re.sub(
+        r'\s+(?:at|by|before|@)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.|ist|utc|eod)?\s*$',
+        '',
+        normalized,
+        flags=re.IGNORECASE,
+    ).strip()
+    if stripped_tail and stripped_tail != normalized:
+        candidates.append(stripped_tail)
 
-    for fmt in MONTH_DAY_FORMATS:
-        try:
-            parsed = datetime.strptime(cleaned, fmt).date()
-            return parsed.replace(year=ref.year)
-        except ValueError:
-            continue
+    for candidate in candidates:
+        for fmt in DATE_FORMATS:
+            try:
+                return datetime.strptime(candidate, fmt).date()
+            except ValueError:
+                continue
+
+        for fmt in MONTH_DAY_FORMATS:
+            try:
+                parsed = datetime.strptime(candidate, fmt).date()
+                return parsed.replace(year=ref.year)
+            except ValueError:
+                continue
 
     return None
 
@@ -92,28 +181,29 @@ def classify_deadline(
     deadline_str: str | None,
     is_completed: bool = False,
     reference_date: date | None = None,
+    anchor_date: date | None = None,
+    now_utc: datetime | None = None,
+    tz_name: str | None = None,
 ) -> str:
     """
     Classify a deadline string into one of: 'overdue', 'due_today', 'upcoming', or 'none'.
-    Completed items are never classified as overdue.
+    - Uses Asia/Kolkata as the default application timezone unless reference_date is explicitly given.
+    - Completed tasks are never classified as 'overdue'.
+    - Unknown deadlines ('TBD', etc.) and ambiguous weekday names without a reliable calendar date
+      classify as 'none' rather than being guessed as upcoming or overdue.
+    - Never alters the original deadline text.
     """
     if not deadline_str or not isinstance(deadline_str, str):
         return 'none'
 
     cleaned = re.sub(r'\s+', ' ', deadline_str).strip()
     lower = cleaned.lower()
-    if not lower or lower in {'tbd', 'none', 'n/a', 'na', 'unscheduled', '-'}:
+    if not lower or lower in UNKNOWN_DEADLINE_TOKENS:
         return 'none'
 
-    ref = reference_date or _utc_today()
+    ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
 
-    if any(tok in lower for tok in ('overdue', 'past due', 'yesterday')):
-        return 'none' if is_completed else 'overdue'
-
-    if lower in {'today', 'eod', 'end of day'} or 'due today' in lower:
-        return 'due_today'
-
-    parsed_date = parse_deadline_date(cleaned, reference_date=ref)
+    parsed_date = parse_deadline_date(cleaned, reference_date=ref, tz_name=tz_name)
     if parsed_date is not None:
         if parsed_date < ref:
             return 'none' if is_completed else 'overdue'
@@ -121,24 +211,96 @@ def classify_deadline(
             return 'due_today'
         return 'upcoming'
 
-    if 'tomorrow' in lower or any(kw in lower for kw in UPCOMING_KEYWORDS):
+    if any(re.search(rf'\b{re.escape(tok)}\b', lower) for tok in ('overdue', 'past due', 'yesterday')):
+        return 'none' if is_completed else 'overdue'
+
+    if lower in {'today', 'eod', 'end of day', 'by eod', 'tonight'} or re.search(r'\bdue\s+today\b', lower):
+        return 'due_today'
+
+    if re.search(r'\btomorrow\b', lower):
+        if anchor_date is not None:
+            target = anchor_date + timedelta(days=1)
+            if target < ref:
+                return 'none' if is_completed else 'overdue'
+            if target == ref:
+                return 'due_today'
         return 'upcoming'
+
+    # Handle relative week expressions carefully using anchor_date when available
+    if any(phrase in lower for phrase in ('next week', 'early next week', 'next sprint', 'next month')):
+        if anchor_date is not None and 'next week' in lower:
+            next_week_end = anchor_date + timedelta(days=(13 - anchor_date.weekday()))
+            return 'upcoming' if ref <= next_week_end else 'none'
+        return 'upcoming'
+
+    if any(phrase in lower for phrase in ('this week', 'end of week')):
+        if anchor_date is not None:
+            week_end = anchor_date + timedelta(days=(6 - anchor_date.weekday()))
+            return 'upcoming' if ref <= week_end else 'none'
+        # Unanchored 'this week' is ambiguous without knowing which week was referenced
+        return 'none'
+
+    # Bare weekday names (e.g., 'Friday', 'Monday 5 PM') have no unambiguous calendar target
+    if any(re.search(rf'\b{day}\b', lower) for day in WEEKDAY_NAMES):
+        return 'none'
 
     return 'none'
 
 
-def compute_task_metrics(action_items, reference_date: date | None = None) -> dict:
-    """Compute task counts, overdue count, and completion percentage for a collection of ActionItem rows."""
+def parse_pagination_params(
+    args,
+    default_per_page: int = DEFAULT_ACTION_ITEMS_PER_PAGE,
+    max_per_page: int = MAX_PAGE_SIZE,
+) -> tuple[int, int]:
+    """Parse and strictly validate `page` and `per_page` query parameters."""
+    raw_page = args.get('page', '1')
+    raw_per_page = args.get('per_page', str(default_per_page))
+
+    try:
+        page = int(str(raw_page).strip())
+    except (ValueError, TypeError) as exc:
+        raise ValueError('page must be a positive integer.') from exc
+    if page < 1:
+        raise ValueError('page must be at least 1.')
+
+    try:
+        per_page = int(str(raw_per_page).strip())
+    except (ValueError, TypeError) as exc:
+        raise ValueError('per_page must be a positive integer.') from exc
+    if per_page < 1 or per_page > max_per_page:
+        raise ValueError(f'per_page must be between 1 and {max_per_page}.')
+
+    return page, per_page
+
+
+def compute_task_metrics(
+    action_items,
+    reference_date: date | None = None,
+    meeting_created_at: datetime | None = None,
+    now_utc: datetime | None = None,
+    tz_name: str | None = None,
+) -> dict:
+    """Compute task counts, overdue count, and completion percentage for ActionItem records."""
+    ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
     items = list(action_items or [])
     total = len(items)
     completed = sum(1 for item in items if bool(item.is_completed))
     pending = total - completed
-    overdue = sum(
-        1
-        for item in items
-        if not bool(item.is_completed)
-        and classify_deadline(item.deadline, is_completed=False, reference_date=reference_date) == 'overdue'
-    )
+    overdue = 0
+    for item in items:
+        if bool(item.is_completed):
+            continue
+        anchor_dt = meeting_created_at or getattr(item, 'created_at', None)
+        anchor_date = _to_app_date(anchor_dt, tz_name=tz_name)
+        if classify_deadline(
+            item.deadline,
+            is_completed=False,
+            reference_date=ref,
+            anchor_date=anchor_date,
+            tz_name=tz_name,
+        ) == 'overdue':
+            overdue += 1
+
     completion_pct = round((completed / total) * 100.0, 1) if total > 0 else 0.0
 
     return {
@@ -150,61 +312,245 @@ def compute_task_metrics(action_items, reference_date: date | None = None) -> di
     }
 
 
-def _to_utc_iso(dt: datetime | None) -> str | None:
-    if not dt:
-        return None
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return f'{dt.isoformat()}Z'
+def _file_exists_safe(file_path: str | None) -> bool:
+    if not file_path:
+        return False
+    try:
+        return Path(file_path).is_file()
+    except OSError:
+        return False
 
 
-def build_analytics_payload(reference_date: date | None = None) -> dict:
-    """Compute platform-wide meeting and action-item analytics directly from SQLite records."""
-    ref = reference_date or _utc_today()
-    meetings = db.session.execute(
-        db.select(Meeting)
-        .options(selectinload(Meeting.action_items))
-        .order_by(Meeting.created_at.desc())
-    ).scalars().all()
+def list_paginated_meetings(
+    page: int = 1,
+    per_page: int = DEFAULT_MEETINGS_PER_PAGE,
+    reference_date: date | None = None,
+    tz_name: str | None = None,
+) -> dict:
+    """
+    Fetch paginated meeting metadata without loading large transcript/summary TEXT blobs,
+    using a single batch action-item query to avoid N+1 database round-trips.
+    """
+    ref = reference_date or get_app_today(tz_name=tz_name)
 
-    all_items: list[ActionItem] = []
-    activity_counts: dict[str, dict] = defaultdict(lambda: {'count': 0, 'completed_meetings': 0})
-    per_meeting_insights: list[dict] = []
+    total = int(db.session.execute(db.select(func.count(Meeting.id))).scalar_one() or 0)
+    pages = max(1, (total + per_page - 1) // per_page) if total > 0 else 0
 
-    for meeting in meetings:
-        items = list(meeting.action_items or [])
-        all_items.extend(items)
+    total_pending_action_items = int(
+        db.session.execute(
+            db.select(func.count(ActionItem.id)).where(ActionItem.is_completed.is_(False))
+        ).scalar_one()
+        or 0
+    )
 
-        metrics = compute_task_metrics(items, reference_date=ref)
-        per_meeting_insights.append({
-            'meeting_id': meeting.id,
-            'meeting_title': meeting.filename,
-            'status': meeting.status,
-            'created_at': _to_utc_iso(meeting.created_at),
-            **metrics,
+    if total == 0 or (pages > 0 and page > pages):
+        return {
+            'items': [],
+            'total': total,
+            'page': page,
+            'per_page': per_page,
+            'pages': pages,
+            'has_next': False,
+            'has_prev': page > 1 and total > 0,
+            'total_pending_action_items': total_pending_action_items,
+        }
+
+    has_transcript_col = (
+        Meeting.transcript.is_not(None) & (func.length(func.trim(Meeting.transcript)) > 0)
+    ).label('has_transcript')
+    has_summary_col = (
+        Meeting.summary.is_not(None) & (func.length(func.trim(Meeting.summary)) > 0)
+    ).label('has_summary')
+
+    stmt = (
+        db.select(
+            Meeting.id,
+            Meeting.filename,
+            Meeting.file_path,
+            Meeting.summary_type,
+            Meeting.language,
+            Meeting.duration,
+            Meeting.status,
+            Meeting.created_at,
+            has_transcript_col,
+            has_summary_col,
+        )
+        .order_by(Meeting.created_at.desc(), Meeting.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+    )
+    rows = db.session.execute(stmt).all()
+    meeting_ids = [row.id for row in rows]
+
+    items_by_meeting: dict[int, list] = defaultdict(list)
+    if meeting_ids:
+        item_rows = db.session.execute(
+            db.select(
+                ActionItem.meeting_id,
+                ActionItem.is_completed,
+                ActionItem.deadline,
+                ActionItem.created_at,
+            ).where(ActionItem.meeting_id.in_(meeting_ids))
+        ).all()
+        for item_row in item_rows:
+            items_by_meeting[item_row.meeting_id].append(
+                SimpleNamespace(
+                    is_completed=item_row.is_completed,
+                    deadline=item_row.deadline,
+                    created_at=item_row.created_at,
+                )
+            )
+
+    items_payload = []
+    for row in rows:
+        items_payload.append({
+            'id': row.id,
+            'filename': row.filename,
+            'summary_type': row.summary_type or 'executive',
+            'language': row.language,
+            'duration': row.duration,
+            'has_audio': _file_exists_safe(row.file_path),
+            'has_transcript': bool(row.has_transcript),
+            'has_summary': bool(row.has_summary),
+            'status': row.status,
+            'created_at': _to_utc_iso(row.created_at),
+            'task_insights': compute_task_metrics(
+                items_by_meeting.get(row.id, []),
+                reference_date=ref,
+                meeting_created_at=row.created_at,
+                tz_name=tz_name,
+            ),
         })
 
-        if meeting.created_at:
-            dt = meeting.created_at
+    return {
+        'items': items_payload,
+        'total': total,
+        'page': page,
+        'per_page': per_page,
+        'pages': pages,
+        'has_next': page < pages,
+        'has_prev': page > 1,
+        'total_pending_action_items': total_pending_action_items,
+    }
+
+
+def build_analytics_payload(
+    reference_date: date | None = None,
+    now_utc: datetime | None = None,
+    tz_name: str | None = None,
+) -> dict:
+    """
+    Compute platform-wide meeting and action-item analytics via SQL aggregations
+    without loading transcript or summary text blobs into memory.
+    """
+    ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
+
+    meeting_rows = db.session.execute(
+        db.select(
+            Meeting.id,
+            Meeting.filename,
+            Meeting.status,
+            Meeting.created_at,
+        ).order_by(Meeting.created_at.desc(), Meeting.id.desc())
+    ).all()
+
+    total_meetings = len(meeting_rows)
+    meeting_created_map = {row.id: row.created_at for row in meeting_rows}
+
+    # Aggregate daily activity
+    activity_counts: dict[str, dict] = defaultdict(lambda: {'count': 0, 'completed_meetings': 0})
+    for row in meeting_rows:
+        if row.created_at:
+            dt = row.created_at
             if dt.tzinfo is not None:
                 dt = dt.astimezone(timezone.utc)
             date_key = dt.strftime('%Y-%m-%d')
             activity_counts[date_key]['count'] += 1
-            if meeting.status == 'completed':
+            if row.status == 'completed':
                 activity_counts[date_key]['completed_meetings'] += 1
 
-    summary_metrics = compute_task_metrics(all_items, reference_date=ref)
-    total_meetings = len(meetings)
-    completed_count = summary_metrics['completed']
-    overdue_count = summary_metrics['overdue']
-    on_track_pending_count = max(0, summary_metrics['pending'] - overdue_count)
+    # SQL aggregation: global and per-meeting task totals & completions
+    per_meeting_agg_rows = db.session.execute(
+        db.select(
+            ActionItem.meeting_id,
+            func.count(ActionItem.id).label('total'),
+            func.coalesce(
+                func.sum(case((ActionItem.is_completed.is_(True), 1), else_=0)),
+                0,
+            ).label('completed'),
+        ).group_by(ActionItem.meeting_id)
+    ).all()
+    counts_by_meeting = {
+        row.meeting_id: (int(row.total or 0), int(row.completed or 0))
+        for row in per_meeting_agg_rows
+    }
 
+    # SQL aggregation: priority distribution
+    priority_rows = db.session.execute(
+        db.select(
+            func.lower(func.coalesce(ActionItem.priority, 'medium')).label('norm_priority'),
+            func.count(ActionItem.id).label('cnt'),
+        ).group_by(func.lower(func.coalesce(ActionItem.priority, 'medium')))
+    ).all()
     priority_counts = {'high': 0, 'medium': 0, 'low': 0}
-    for item in all_items:
-        p = (item.priority or 'medium').strip().lower()
+    for row in priority_rows:
+        p = (row.norm_priority or 'medium').strip().lower()
         if p not in priority_counts:
             p = 'medium'
-        priority_counts[p] += 1
+        priority_counts[p] += int(row.cnt or 0)
+
+    # Fetch only pending deadlines to compute overdue status accurately in Asia/Kolkata
+    pending_deadline_rows = db.session.execute(
+        db.select(
+            ActionItem.meeting_id,
+            ActionItem.deadline,
+            ActionItem.created_at,
+        ).where(ActionItem.is_completed.is_(False))
+    ).all()
+
+    overdue_by_meeting: dict[int, int] = defaultdict(int)
+    for item_row in pending_deadline_rows:
+        anchor_dt = meeting_created_map.get(item_row.meeting_id) or item_row.created_at
+        anchor_date = _to_app_date(anchor_dt, tz_name=tz_name)
+        if classify_deadline(
+            item_row.deadline,
+            is_completed=False,
+            reference_date=ref,
+            anchor_date=anchor_date,
+            tz_name=tz_name,
+        ) == 'overdue':
+            overdue_by_meeting[item_row.meeting_id] += 1
+
+    per_meeting_insights: list[dict] = []
+    total_tasks = 0
+    completed_tasks = 0
+    total_overdue = 0
+
+    for row in meeting_rows:
+        m_total, m_completed = counts_by_meeting.get(row.id, (0, 0))
+        m_pending = max(0, m_total - m_completed)
+        m_overdue = overdue_by_meeting.get(row.id, 0)
+        m_pct = round((m_completed / m_total) * 100.0, 1) if m_total > 0 else 0.0
+
+        total_tasks += m_total
+        completed_tasks += m_completed
+        total_overdue += m_overdue
+
+        per_meeting_insights.append({
+            'meeting_id': row.id,
+            'meeting_title': row.filename,
+            'status': row.status,
+            'created_at': _to_utc_iso(row.created_at),
+            'total': m_total,
+            'completed': m_completed,
+            'pending': m_pending,
+            'overdue': m_overdue,
+            'completion_percentage': m_pct,
+        })
+
+    pending_tasks = max(0, total_tasks - completed_tasks)
+    on_track_pending_count = max(0, pending_tasks - total_overdue)
+    completion_pct = round((completed_tasks / total_tasks) * 100.0, 1) if total_tasks > 0 else 0.0
 
     meeting_activity = [
         {
@@ -216,18 +562,19 @@ def build_analytics_payload(reference_date: date | None = None) -> dict:
     ]
 
     return {
+        'timezone': (tz_name or os.getenv('APP_TIMEZONE') or DEFAULT_APP_TIMEZONE).strip() or DEFAULT_APP_TIMEZONE,
         'summary': {
             'total_meetings': total_meetings,
-            'total_action_items': summary_metrics['total'],
-            'completed_action_items': summary_metrics['completed'],
-            'pending_action_items': summary_metrics['pending'],
-            'overdue_action_items': overdue_count,
-            'completion_percentage': summary_metrics['completion_percentage'],
+            'total_action_items': total_tasks,
+            'completed_action_items': completed_tasks,
+            'pending_action_items': pending_tasks,
+            'overdue_action_items': total_overdue,
+            'completion_percentage': completion_pct,
         },
         'status_distribution': [
-            {'status': 'completed', 'label': 'Completed', 'count': completed_count},
+            {'status': 'completed', 'label': 'Completed', 'count': completed_tasks},
             {'status': 'pending', 'label': 'Pending (On Track)', 'count': on_track_pending_count},
-            {'status': 'overdue', 'label': 'Overdue', 'count': overdue_count},
+            {'status': 'overdue', 'label': 'Overdue', 'count': total_overdue},
         ],
         'priority_distribution': [
             {'priority': 'high', 'label': 'High', 'count': priority_counts['high']},
@@ -239,36 +586,14 @@ def build_analytics_payload(reference_date: date | None = None) -> dict:
     }
 
 
-def query_global_action_items(
-    status: str = 'all',
-    priority: str = 'all',
-    assignee: str = 'all',
-    deadline: str = 'all',
-    search_query: str = '',
-    meeting_id: int | None = None,
-    reference_date: date | None = None,
-) -> dict:
-    """
-    Query action items across all meetings with validated filters and search.
-    """
-    ref = reference_date or _utc_today()
-
-    # Collect distinct assignees across all items for the filter dropdown
-    all_assignees_raw = db.session.execute(
-        db.select(ActionItem.assignee).distinct()
-    ).scalars().all()
-    assignees = sorted(
-        {(a or 'TBD').strip() or 'TBD' for a in all_assignees_raw},
-        key=lambda val: (val.lower() == 'tbd', val.lower()),
-    )
-
-    total_count = int(db.session.execute(db.select(func.count(ActionItem.id))).scalar_one() or 0)
-
-    stmt = (
-        db.select(ActionItem, Meeting.filename, Meeting.created_at)
-        .join(Meeting, ActionItem.meeting_id == Meeting.id)
-    )
-
+def _apply_global_action_item_filters(
+    stmt,
+    status: str,
+    priority: str,
+    assignee: str,
+    search_query: str,
+    meeting_id: int | None,
+):
     if meeting_id is not None:
         stmt = stmt.where(ActionItem.meeting_id == meeting_id)
 
@@ -296,25 +621,129 @@ def query_global_action_items(
             | Meeting.filename.ilike(pattern, escape='\\')
         )
 
-    stmt = stmt.order_by(
+    return stmt
+
+
+def query_global_action_items(
+    status: str = 'all',
+    priority: str = 'all',
+    assignee: str = 'all',
+    deadline: str = 'all',
+    search_query: str = '',
+    meeting_id: int | None = None,
+    page: int = 1,
+    per_page: int = DEFAULT_ACTION_ITEMS_PER_PAGE,
+    reference_date: date | None = None,
+    now_utc: datetime | None = None,
+    tz_name: str | None = None,
+) -> dict:
+    """
+    Query action items across all meetings with validated SQL filters, search,
+    Asia/Kolkata deadline classification, and pagination.
+    """
+    ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
+
+    all_assignees_raw = db.session.execute(
+        db.select(ActionItem.assignee).distinct()
+    ).scalars().all()
+    assignees = sorted(
+        {(a or 'TBD').strip() or 'TBD' for a in all_assignees_raw},
+        key=lambda val: (val.lower() == 'tbd', val.lower()),
+    )
+
+    total_count = int(db.session.execute(db.select(func.count(ActionItem.id))).scalar_one() or 0)
+
+    order_clauses = (
         ActionItem.is_completed.asc(),
         Meeting.created_at.desc(),
         ActionItem.item_order.asc(),
         ActionItem.id.asc(),
     )
 
-    rows = db.session.execute(stmt).all()
+    if deadline == 'all':
+        count_stmt = (
+            db.select(func.count(ActionItem.id))
+            .select_from(ActionItem)
+            .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        )
+        count_stmt = _apply_global_action_item_filters(
+            count_stmt, status, priority, assignee, search_query, meeting_id
+        )
+        filtered_count = int(db.session.execute(count_stmt).scalar_one() or 0)
+
+        data_stmt = (
+            db.select(ActionItem, Meeting.filename, Meeting.created_at)
+            .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        )
+        data_stmt = _apply_global_action_item_filters(
+            data_stmt, status, priority, assignee, search_query, meeting_id
+        )
+        data_stmt = (
+            data_stmt.order_by(*order_clauses)
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+        )
+        rows = db.session.execute(data_stmt).all()
+    else:
+        # Filter lightweight deadline columns first, then hydrate only the active page
+        candidate_stmt = (
+            db.select(
+                ActionItem.id,
+                ActionItem.deadline,
+                ActionItem.is_completed,
+                ActionItem.created_at,
+                Meeting.created_at.label('meeting_created_at'),
+            )
+            .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        )
+        candidate_stmt = _apply_global_action_item_filters(
+            candidate_stmt, status, priority, assignee, search_query, meeting_id
+        )
+        candidate_stmt = candidate_stmt.order_by(*order_clauses)
+        candidates = db.session.execute(candidate_stmt).all()
+
+        matched_ids: list[int] = []
+        for cand in candidates:
+            anchor_date = _to_app_date(cand.meeting_created_at or cand.created_at, tz_name=tz_name)
+            d_status = classify_deadline(
+                cand.deadline,
+                is_completed=bool(cand.is_completed),
+                reference_date=ref,
+                anchor_date=anchor_date,
+                tz_name=tz_name,
+            )
+            if d_status == deadline:
+                matched_ids.append(cand.id)
+
+        filtered_count = len(matched_ids)
+        start_idx = (page - 1) * per_page
+        page_ids = matched_ids[start_idx:start_idx + per_page]
+
+        if page_ids:
+            row_map = {
+                row[0].id: row
+                for row in db.session.execute(
+                    db.select(ActionItem, Meeting.filename, Meeting.created_at)
+                    .join(Meeting, ActionItem.meeting_id == Meeting.id)
+                    .where(ActionItem.id.in_(page_ids))
+                ).all()
+            }
+            rows = [row_map[item_id] for item_id in page_ids if item_id in row_map]
+        else:
+            rows = []
+
+    pages = max(1, (filtered_count + per_page - 1) // per_page) if filtered_count > 0 else 0
 
     items_payload: list[dict] = []
     for item, meeting_title, meeting_created_at in rows:
+        anchor_date = _to_app_date(meeting_created_at or item.created_at, tz_name=tz_name)
         deadline_status = classify_deadline(
             item.deadline,
             is_completed=bool(item.is_completed),
             reference_date=ref,
+            anchor_date=anchor_date,
+            tz_name=tz_name,
         )
-        if deadline != 'all' and deadline_status != deadline:
-            continue
-
         item_dict = item.to_dict()
         item_dict['meeting_title'] = meeting_title
         item_dict['meeting_created_at'] = _to_utc_iso(meeting_created_at)
@@ -325,6 +754,13 @@ def query_global_action_items(
     return {
         'items': items_payload,
         'total_count': total_count,
-        'filtered_count': len(items_payload),
+        'filtered_count': filtered_count,
+        'total': filtered_count,
+        'page': page,
+        'per_page': per_page,
+        'pages': pages,
+        'has_next': page < pages,
+        'has_prev': page > 1 and filtered_count > 0,
         'assignees': assignees,
+        'timezone': (tz_name or os.getenv('APP_TIMEZONE') or DEFAULT_APP_TIMEZONE).strip() or DEFAULT_APP_TIMEZONE,
     }

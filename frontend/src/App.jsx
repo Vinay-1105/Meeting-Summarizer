@@ -36,7 +36,18 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('summary'); // 'summary' | 'action_items' | 'transcript'
   const [activeView, setActiveView] = useState('workspace'); // 'workspace' | 'analytics' | 'action_items'
   const [selectedSummaryType, setSelectedSummaryType] = useState('executive');
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPagination, setHistoryPagination] = useState({
+    page: 1,
+    per_page: 20,
+    total: 0,
+    pages: 0,
+    has_next: false,
+    has_prev: false,
+  });
+  const [totalPendingActionItems, setTotalPendingActionItems] = useState(0);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(null);
   const [isMeetingLoading, setIsMeetingLoading] = useState(false);
   const [showSummarySuccess, setShowSummarySuccess] = useState(false);
   const [exportingFormat, setExportingFormat] = useState(null); // null | 'pdf' | 'docx' | 'csv'
@@ -53,6 +64,14 @@ export default function App() {
     total_count: 0,
     filtered_count: 0,
     assignees: [],
+    pagination: {
+      page: 1,
+      per_page: 20,
+      total: 0,
+      pages: 0,
+      has_next: false,
+      has_prev: false,
+    },
   });
   const [globalFilters, setGlobalFilters] = useState({
     status: 'all',
@@ -61,60 +80,153 @@ export default function App() {
     deadline: 'all',
     q: '',
   });
+  const [globalPage, setGlobalPage] = useState(1);
   const [isGlobalItemsLoading, setIsGlobalItemsLoading] = useState(false);
   const [globalItemsError, setGlobalItemsError] = useState(null);
+
+  const isMountedRef = useRef(true);
   const detailRequestIdRef = useRef(0);
   const globalItemsRequestIdRef = useRef(0);
-
-  // Fetch initial meeting records from backend SQLite
-  const fetchMeetings = useCallback(async () => {
-    setIsHistoryLoading(true);
-    try {
-      const data = await apiRequest(API_ENDPOINTS.meetings);
-      setMeetings(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setErrorMessage(err.message || 'Failed to load meeting history.');
-    } finally {
-      setIsHistoryLoading(false);
-    }
-  }, []);
+  const historyAbortRef = useRef(null);
+  const detailAbortRef = useRef(null);
+  const analyticsAbortRef = useRef(null);
+  const globalItemsAbortRef = useRef(null);
+  const transcribeInFlightRef = useRef(false);
+  const summarizeInFlightRef = useRef(false);
 
   useEffect(() => {
-    fetchMeetings();
-  }, [fetchMeetings]);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      historyAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+      analyticsAbortRef.current?.abort();
+      globalItemsAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Fetch paginated meeting metadata from backend SQLite
+  const fetchMeetings = useCallback(async (pageToLoad = historyPage) => {
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+
+    setIsHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const data = await apiRequest(API_ENDPOINTS.meetingsList({ page: pageToLoad }), {
+        signal: controller.signal,
+      });
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      if (Array.isArray(data)) {
+        setMeetings(data);
+        setHistoryPagination({
+          page: 1,
+          per_page: data.length || 20,
+          total: data.length,
+          pages: data.length > 0 ? 1 : 0,
+          has_next: false,
+          has_prev: false,
+        });
+        setTotalPendingActionItems(
+          data.reduce((sum, m) => sum + (m.task_insights?.pending || 0), 0)
+        );
+      } else {
+        const items = Array.isArray(data?.items) ? data.items : [];
+        setMeetings(items);
+        setHistoryPagination({
+          page: data?.page ?? pageToLoad,
+          per_page: data?.per_page ?? 20,
+          total: data?.total ?? items.length,
+          pages: data?.pages ?? (items.length > 0 ? 1 : 0),
+          has_next: Boolean(data?.has_next),
+          has_prev: Boolean(data?.has_prev),
+        });
+        setTotalPendingActionItems(
+          typeof data?.total_pending_action_items === 'number'
+            ? data.total_pending_action_items
+            : items.reduce((sum, m) => sum + (m.task_insights?.pending || 0), 0)
+        );
+      }
+    } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
+      const msg = err.message || 'Failed to load meeting history.';
+      setHistoryError(msg);
+      setErrorMessage(msg);
+    } finally {
+      if (isMountedRef.current && historyAbortRef.current === controller) {
+        setIsHistoryLoading(false);
+      }
+    }
+  }, [historyPage]);
+
+  useEffect(() => {
+    fetchMeetings(historyPage);
+  }, [historyPage, fetchMeetings]);
 
   const fetchAnalytics = useCallback(async () => {
+    analyticsAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+
     setIsAnalyticsLoading(true);
     setAnalyticsError(null);
     try {
-      const data = await apiRequest(API_ENDPOINTS.analytics);
+      const data = await apiRequest(API_ENDPOINTS.analytics, {
+        signal: controller.signal,
+      });
+      if (!isMountedRef.current || controller.signal.aborted) return;
       setAnalyticsData(data);
     } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
       setAnalyticsError(err.message || 'Failed to load analytics.');
     } finally {
-      setIsAnalyticsLoading(false);
+      if (isMountedRef.current && analyticsAbortRef.current === controller) {
+        setIsAnalyticsLoading(false);
+      }
     }
   }, []);
 
-  const fetchGlobalActionItems = useCallback(async (filtersToApply) => {
+  const fetchGlobalActionItems = useCallback(async (filtersToApply, pageToLoad = 1) => {
+    globalItemsAbortRef.current?.abort();
+    const controller = new AbortController();
+    globalItemsAbortRef.current = controller;
+
     const reqId = ++globalItemsRequestIdRef.current;
     setIsGlobalItemsLoading(true);
     setGlobalItemsError(null);
     try {
-      const data = await apiRequest(API_ENDPOINTS.globalActionItems(filtersToApply));
-      if (reqId !== globalItemsRequestIdRef.current) return;
+      const data = await apiRequest(
+        API_ENDPOINTS.globalActionItems({ ...filtersToApply, page: pageToLoad }),
+        { signal: controller.signal }
+      );
+      if (!isMountedRef.current || controller.signal.aborted || reqId !== globalItemsRequestIdRef.current) {
+        return;
+      }
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const filteredCount = data?.filtered_count ?? data?.total ?? items.length;
       setGlobalItemsData({
-        items: Array.isArray(data?.items) ? data.items : [],
+        items,
         total_count: data?.total_count ?? 0,
-        filtered_count: data?.filtered_count ?? 0,
+        filtered_count: filteredCount,
         assignees: Array.isArray(data?.assignees) ? data.assignees : [],
+        pagination: {
+          page: data?.page ?? pageToLoad,
+          per_page: data?.per_page ?? 20,
+          total: filteredCount,
+          pages: data?.pages ?? (filteredCount > 0 ? 1 : 0),
+          has_next: Boolean(data?.has_next),
+          has_prev: Boolean(data?.has_prev),
+        },
       });
     } catch (err) {
-      if (reqId === globalItemsRequestIdRef.current) {
-        setGlobalItemsError(err.message || 'Failed to load action items.');
+      if (!isMountedRef.current || err?.isAborted || reqId !== globalItemsRequestIdRef.current) {
+        return;
       }
+      setGlobalItemsError(err.message || 'Failed to load action items.');
     } finally {
-      if (reqId === globalItemsRequestIdRef.current) {
+      if (isMountedRef.current && reqId === globalItemsRequestIdRef.current) {
         setIsGlobalItemsLoading(false);
       }
     }
@@ -128,12 +240,13 @@ export default function App() {
 
   useEffect(() => {
     if (activeView === 'action_items') {
-      fetchGlobalActionItems(globalFilters);
+      fetchGlobalActionItems(globalFilters, globalPage);
     }
-  }, [activeView, globalFilters, fetchGlobalActionItems]);
+  }, [activeView, globalFilters, globalPage, fetchGlobalActionItems]);
 
   // 2. Transcribe uploaded meeting (accepts explicit meeting object to avoid stale closures)
   const handleTranscribe = async (meetingId, meetingSnapshot = null) => {
+    if (transcribeInFlightRef.current) return;
     const targetMeeting = meetingSnapshot || activeMeeting;
     const targetId = meetingId || targetMeeting?.id;
     if (!targetId) {
@@ -141,6 +254,7 @@ export default function App() {
       return;
     }
 
+    transcribeInFlightRef.current = true;
     setIsTranscribing(true);
     setErrorMessage(null);
     setShowSummarySuccess(false);
@@ -154,6 +268,7 @@ export default function App() {
         }),
         timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       });
+      if (!isMountedRef.current) return;
 
       const serverMeeting = data.meeting || {};
       const updatedMeeting = {
@@ -186,6 +301,7 @@ export default function App() {
       setStep(2);
       setActiveTab('transcript');
     } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
       setErrorMessage(err.message || 'Transcription failed. You can retry without re-uploading.');
       setActiveMeeting((prev) =>
         prev && prev.id === targetId ? { ...prev, status: 'failed' } : prev
@@ -194,7 +310,10 @@ export default function App() {
         prev.map((m) => (m.id === targetId ? { ...m, status: 'failed' } : m))
       );
     } finally {
-      setIsTranscribing(false);
+      transcribeInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsTranscribing(false);
+      }
     }
   };
 
@@ -212,18 +331,21 @@ export default function App() {
     setStep(2);
     setActiveTab('transcript');
 
-    // Prepend new meeting to history sidebar immediately
+    // Prepend new meeting to history sidebar page 1 immediately
+    setHistoryPage(1);
     setMeetings((prev) => [newMeeting, ...prev.filter((m) => m.id !== newMeeting.id)]);
+    setHistoryPagination((prev) => ({ ...prev, total: (prev.total || 0) + 1 }));
 
     await handleTranscribe(newMeeting.id, newMeeting);
   };
 
   // 3. Summarize active meeting transcript in the requested summary style
   const handleSummarize = async (summaryTypeOverride = null, replaceActionItems = null) => {
-    if (!activeMeeting?.transcript) return;
+    if (!activeMeeting?.transcript || summarizeInFlightRef.current) return;
 
     const targetId = activeMeeting.id;
     const chosenType = summaryTypeOverride || selectedSummaryType || 'executive';
+    summarizeInFlightRef.current = true;
     setSelectedSummaryType(chosenType);
     setIsSummarizing(true);
     setErrorMessage(null);
@@ -245,6 +367,7 @@ export default function App() {
         body: JSON.stringify(requestBody),
         timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       });
+      if (!isMountedRef.current) return;
 
       const serverMeeting = data.meeting || {};
       const updatedFields = {
@@ -269,21 +392,30 @@ export default function App() {
         prev.map((m) => (m.id === targetId ? { ...m, ...updatedFields } : m))
       );
 
+      fetchMeetings(historyPage);
       if (activeView === 'analytics') {
         fetchAnalytics();
       } else if (activeView === 'action_items') {
-        fetchGlobalActionItems(globalFilters);
+        fetchGlobalActionItems(globalFilters, globalPage);
       }
 
       setStep(3);
       setActiveTab('summary');
       setShowSummarySuccess(true);
-      setTimeout(() => setShowSummarySuccess(false), 3500);
+      setTimeout(() => {
+        if (isMountedRef.current) {
+          setShowSummarySuccess(false);
+        }
+      }, 3500);
     } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
       setErrorMessage(err.message || 'Summarization error occurred.');
       setShowSummarySuccess(false);
     } finally {
-      setIsSummarizing(false);
+      summarizeInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsSummarizing(false);
+      }
     }
   };
 
@@ -302,12 +434,15 @@ export default function App() {
 
     try {
       await apiRequest(API_ENDPOINTS.meetingById(id), { method: 'DELETE' });
+      if (!isMountedRef.current) return;
+      fetchMeetings(historyPage);
       if (activeView === 'analytics') {
         fetchAnalytics();
       } else if (activeView === 'action_items') {
-        fetchGlobalActionItems(globalFilters);
+        fetchGlobalActionItems(globalFilters, globalPage);
       }
     } catch (err) {
+      if (!isMountedRef.current || err?.isAborted) return;
       setMeetings(previousMeetings);
       if (previousActive?.id === id) {
         setActiveMeeting(previousActive);
@@ -324,6 +459,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!isMountedRef.current) return data?.action_item;
       const created = data?.action_item;
       const newInsights = data?.task_insights;
       if (created) {
@@ -348,12 +484,17 @@ export default function App() {
               }
             : prev
         );
+        if (!created.is_completed) {
+          setTotalPendingActionItems((prev) => prev + 1);
+        }
       }
       if (activeView === 'analytics') fetchAnalytics();
-      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
       return created;
     } catch (err) {
-      setErrorMessage(err.message || 'Failed to add action item.');
+      if (isMountedRef.current && !err?.isAborted) {
+        setErrorMessage(err.message || 'Failed to add action item.');
+      }
       throw err;
     }
   };
@@ -438,16 +579,21 @@ export default function App() {
           ),
         }));
       }
+      if ('is_completed' in updates) {
+        fetchMeetings(historyPage);
+      }
       if (activeView === 'analytics') fetchAnalytics();
-      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
       return savedItem;
     } catch (err) {
-      setMeetings(previousMeetings);
-      setActiveMeeting((prev) =>
-        prev && prev.id === meetingId && previousActive?.id === meetingId ? previousActive : prev
-      );
-      setGlobalItemsData(previousGlobalItems);
-      setErrorMessage(err.message || 'Failed to update action item.');
+      if (isMountedRef.current && !err?.isAborted) {
+        setMeetings(previousMeetings);
+        setActiveMeeting((prev) =>
+          prev && prev.id === meetingId && previousActive?.id === meetingId ? previousActive : prev
+        );
+        setGlobalItemsData(previousGlobalItems);
+        setErrorMessage(err.message || 'Failed to update action item.');
+      }
       throw err;
     }
   };
@@ -468,6 +614,7 @@ export default function App() {
 
     try {
       const data = await apiRequest(API_ENDPOINTS.actionItemById(meetingId, itemId), { method: 'DELETE' });
+      if (!isMountedRef.current) return;
       const newInsights = data?.task_insights;
       if (newInsights) {
         setMeetings((prev) =>
@@ -477,14 +624,17 @@ export default function App() {
           prev && prev.id === meetingId ? { ...prev, task_insights: newInsights } : prev
         );
       }
+      fetchMeetings(historyPage);
       if (activeView === 'analytics') fetchAnalytics();
-      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
     } catch (err) {
-      setMeetings(previousMeetings);
-      setActiveMeeting((prev) =>
-        prev && prev.id === meetingId && previousActive?.id === meetingId ? previousActive : prev
-      );
-      setErrorMessage(err.message || 'Failed to delete action item.');
+      if (isMountedRef.current && !err?.isAborted) {
+        setMeetings(previousMeetings);
+        setActiveMeeting((prev) =>
+          prev && prev.id === meetingId && previousActive?.id === meetingId ? previousActive : prev
+        );
+        setErrorMessage(err.message || 'Failed to delete action item.');
+      }
       throw err;
     }
   };
@@ -577,7 +727,12 @@ export default function App() {
   };
 
   const handleSelectHistoryMeeting = async (meeting, targetTab = null) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
     const reqId = ++detailRequestIdRef.current;
+    const hasSummary = meeting.has_summary ?? Boolean(meeting.summary);
     setActiveView('workspace');
     setActiveMeeting(meeting);
     setSelectedSummaryType(meeting.summary_type || 'executive');
@@ -587,9 +742,9 @@ export default function App() {
     setIsEmailModalOpen(false);
     setShowSummarySuccess(false);
     if (targetTab) {
-      setStep(meeting.summary ? 3 : 2);
+      setStep(hasSummary ? 3 : 2);
       setActiveTab(targetTab);
-    } else if (meeting.summary) {
+    } else if (hasSummary) {
       setStep(3);
       setActiveTab('summary');
     } else {
@@ -599,8 +754,10 @@ export default function App() {
 
     setIsMeetingLoading(true);
     try {
-      const fullMeeting = await apiRequest(API_ENDPOINTS.meetingById(meeting.id));
-      if (reqId !== detailRequestIdRef.current || !fullMeeting) {
+      const fullMeeting = await apiRequest(API_ENDPOINTS.meetingById(meeting.id), {
+        signal: controller.signal,
+      });
+      if (!isMountedRef.current || controller.signal.aborted || reqId !== detailRequestIdRef.current || !fullMeeting) {
         return;
       }
 
@@ -618,11 +775,11 @@ export default function App() {
         setStep(3);
       }
     } catch (err) {
-      if (reqId === detailRequestIdRef.current) {
+      if (isMountedRef.current && !err?.isAborted && reqId === detailRequestIdRef.current) {
         setErrorMessage(err.message || 'Failed to load full meeting details.');
       }
     } finally {
-      if (reqId === detailRequestIdRef.current) {
+      if (isMountedRef.current && reqId === detailRequestIdRef.current) {
         setIsMeetingLoading(false);
       }
     }
@@ -634,6 +791,7 @@ export default function App() {
   };
 
   const handleReset = () => {
+    detailAbortRef.current?.abort();
     detailRequestIdRef.current += 1;
     setIsMeetingLoading(false);
     setActiveView('workspace');
@@ -648,10 +806,17 @@ export default function App() {
     setShowSummarySuccess(false);
   };
 
-  const pendingActionItemsCount = meetings.reduce(
-    (sum, m) => sum + (m.task_insights?.pending || 0),
-    0
-  );
+  const handleChangeGlobalFilters = (nextFilters) => {
+    setGlobalFilters(nextFilters);
+    setGlobalPage(1);
+  };
+
+  const handleResetGlobalFilters = () => {
+    setGlobalFilters({ status: 'all', priority: 'all', assignee: 'all', deadline: 'all', q: '' });
+    setGlobalPage(1);
+  };
+
+  const pendingActionItemsCount = totalPendingActionItems;
 
   return (
     <div className="min-h-screen bg-obsidian-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
@@ -678,15 +843,16 @@ export default function App() {
           <AllActionItemsPage
             items={globalItemsData.items}
             totalCount={globalItemsData.total_count}
+            filteredCount={globalItemsData.filtered_count}
             assignees={globalItemsData.assignees}
             filters={globalFilters}
+            pagination={globalItemsData.pagination}
             isLoading={isGlobalItemsLoading}
             error={globalItemsError}
-            onChangeFilters={setGlobalFilters}
-            onResetFilters={() =>
-              setGlobalFilters({ status: 'all', priority: 'all', assignee: 'all', deadline: 'all', q: '' })
-            }
-            onRefresh={() => fetchGlobalActionItems(globalFilters)}
+            onChangeFilters={handleChangeGlobalFilters}
+            onResetFilters={handleResetGlobalFilters}
+            onPageChange={(nextPage) => setGlobalPage(nextPage)}
+            onRefresh={() => fetchGlobalActionItems(globalFilters, globalPage)}
             onUpdateActionItem={handleUpdateActionItem}
             onOpenMeeting={(meetingId) => handleOpenMeetingById(meetingId, 'action_items')}
           />
@@ -811,8 +977,19 @@ export default function App() {
               </div>
             )}
 
+            {/* Loading selected historical meeting details */}
+            {activeMeeting && !activeMeeting.transcript && !isTranscribing && isMeetingLoading && (
+              <div className="glass-panel rounded-3xl p-8 sm:p-14 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-3 shadow-md">
+                <Loader2 className="w-8 h-8 text-indigo-400 animate-spin" />
+                <div>
+                  <h3 className="text-base font-bold text-white">Loading Meeting Details</h3>
+                  <p className="text-xs text-slate-400 mt-1">{activeMeeting.filename || 'Fetching transcript & summary...'}</p>
+                </div>
+              </div>
+            )}
+
             {/* Uploaded / Failed Transcription Recovery Screen */}
-            {activeMeeting && !activeMeeting.transcript && !isTranscribing && (
+            {activeMeeting && !activeMeeting.transcript && !isTranscribing && !isMeetingLoading && (
               <div className="glass-panel rounded-3xl p-8 sm:p-12 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-4 shadow-md">
                 <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shadow-inner">
                   <AlertCircle className="w-7 h-7" />
@@ -1064,8 +1241,11 @@ export default function App() {
               onSelectMeeting={handleSelectHistoryMeeting}
               activeMeetingId={activeMeeting?.id}
               onDeleteMeeting={handleDeleteMeeting}
-              onRefresh={fetchMeetings}
+              onRefresh={() => fetchMeetings(historyPage)}
               isLoading={isHistoryLoading}
+              error={historyError}
+              pagination={historyPagination}
+              onPageChange={(nextPage) => setHistoryPage(nextPage)}
             />
           </div>
         </div>
