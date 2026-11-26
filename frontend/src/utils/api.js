@@ -1,0 +1,111 @@
+const DEFAULT_TIMEOUT_MS = 30000;
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, data = null, isNetworkError = false, isTimeout = false } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+    this.isNetworkError = isNetworkError;
+    this.isTimeout = isTimeout;
+  }
+}
+
+/**
+ * Safely parse a Fetch Response body without throwing on empty bodies or HTML error pages.
+ */
+export async function parseResponseBody(response) {
+  const rawText = await response.text();
+  if (!rawText || !rawText.trim()) {
+    return { data: null, rawText: '' };
+  }
+
+  try {
+    return { data: JSON.parse(rawText), rawText };
+  } catch {
+    return { data: null, rawText };
+  }
+}
+
+/**
+ * Derive a safe, user-friendly error message from an HTTP response and parsed body.
+ */
+export function extractApiErrorMessage(status, data, fallback = 'Request failed') {
+  if (data && typeof data === 'object') {
+    const candidate = data.error || data.message;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+
+  if (status === 413) {
+    return 'File is too large. Maximum supported upload size is 25MB.';
+  }
+  if (status === 404) {
+    return 'Requested resource was not found.';
+  }
+  if (status === 429) {
+    return 'Too many requests. Please wait a moment and retry.';
+  }
+  if (status === 504) {
+    return 'The AI service timed out. Please try again.';
+  }
+  if (status >= 500) {
+    return `Server error (HTTP ${status}). Please try again later.`;
+  }
+  if (status >= 400) {
+    return `Request failed (HTTP ${status}).`;
+  }
+
+  return fallback;
+}
+
+/**
+ * Execute a fetch request with timeout, safe JSON/non-JSON parsing, and normalized ApiError throwing.
+ */
+export async function apiRequest(url, options = {}) {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+
+  // Merge caller signal if provided
+  if (fetchOptions.signal) {
+    if (fetchOptions.signal.aborted) {
+      clearTimeout(timerId);
+      controller.abort();
+    } else {
+      fetchOptions.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+  }
+
+  let response;
+  try {
+    response = await fetch(url, {
+      ...fetchOptions,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError('Request timed out. Please check your connection and try again.', {
+        isTimeout: true,
+      });
+    }
+    throw new ApiError('Unable to reach the server. Please ensure the backend service is running.', {
+      isNetworkError: true,
+    });
+  } finally {
+    clearTimeout(timerId);
+  }
+
+  const { data } = await parseResponseBody(response);
+
+  if (!response.ok) {
+    const message = extractApiErrorMessage(response.status, data);
+    throw new ApiError(message, {
+      status: response.status,
+      data,
+    });
+  }
+
+  return data;
+}

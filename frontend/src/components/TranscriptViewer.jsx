@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
-import { Copy, Check, FileText, Download, Sparkles, Loader2, Search } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { Copy, Check, FileText, Download, Sparkles, Loader2, Search, Volume2, Play } from 'lucide-react';
 
 export default function TranscriptViewer({
   transcript,
   segments = [],
+  audioUrl = null,
+  isLoading = false,
   filename,
   onSummarize,
   isSummarizing
@@ -11,12 +13,18 @@ export default function TranscriptViewer({
   const [copied, setCopied] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('full');
+  const [currentTime, setCurrentTime] = useState(null);
+  const audioRef = useRef(null);
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!transcript) return;
-    navigator.clipboard.writeText(transcript);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard?.writeText(transcript);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
   };
 
   const handleDownload = () => {
@@ -30,16 +38,24 @@ export default function TranscriptViewer({
     URL.revokeObjectURL(url);
   };
 
+  const handleSeekToSegment = (startSeconds) => {
+    if (!audioRef.current) return;
+    audioRef.current.currentTime = Number(startSeconds) || 0;
+    setCurrentTime(Number(startSeconds) || 0);
+    audioRef.current.play().catch(() => {});
+  };
+
   const wordCount = transcript ? transcript.trim().split(/\s+/).length : 0;
   const estimatedReadTime = Math.ceil(wordCount / 200);
 
   const formatTimestamp = (seconds) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
+    const safeSec = Math.max(0, Number(seconds) || 0);
+    const mins = Math.floor(safeSec / 60);
+    const secs = Math.floor(safeSec % 60);
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const filteredSegments = segments.filter(seg =>
+  const filteredSegments = segments.filter((seg) =>
     seg.text.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
@@ -69,9 +85,18 @@ export default function TranscriptViewer({
 
         {/* Action Controls */}
         <div className="flex items-center space-x-2">
+          {isLoading && (!segments || segments.length === 0) && (
+            <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-obsidian-900 border border-obsidian-700 text-[11px] text-indigo-300">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              <span>Loading timestamps...</span>
+            </span>
+          )}
           {segments && segments.length > 0 && (
-            <div className="bg-obsidian-900 rounded-xl p-0.5 border border-obsidian-700 flex text-xs">
+            <div role="tablist" aria-label="Transcript view mode" className="bg-obsidian-900 rounded-xl p-0.5 border border-obsidian-700 flex text-xs">
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'full'}
                 onClick={() => setActiveTab('full')}
                 className={`px-3 py-1.5 rounded-lg transition-all ${activeTab === 'full'
                     ? 'bg-indigo-600 text-white font-medium shadow-sm'
@@ -81,6 +106,9 @@ export default function TranscriptViewer({
                 Text
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'segments'}
                 onClick={() => setActiveTab('segments')}
                 className={`px-3 py-1.5 rounded-lg transition-all ${activeTab === 'segments'
                     ? 'bg-indigo-600 text-white font-medium shadow-sm'
@@ -93,7 +121,9 @@ export default function TranscriptViewer({
           )}
 
           <button
+            type="button"
             onClick={handleCopy}
+            aria-label="Copy transcript"
             className="p-2 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-300 hover:text-white transition-colors"
             title="Copy transcript"
           >
@@ -101,7 +131,9 @@ export default function TranscriptViewer({
           </button>
 
           <button
+            type="button"
             onClick={handleDownload}
+            aria-label="Download transcript as TXT"
             className="p-2 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-300 hover:text-white transition-colors"
             title="Download TXT"
           >
@@ -109,6 +141,29 @@ export default function TranscriptViewer({
           </button>
         </div>
       </div>
+
+      {/* Persisted Audio Playback Player */}
+      {audioUrl && (
+        <div className="mt-4 p-3 rounded-2xl bg-obsidian-900/90 border border-obsidian-700 flex flex-col sm:flex-row items-center gap-3">
+          <div className="flex items-center space-x-2 text-xs text-slate-300 flex-shrink-0">
+            <Volume2 className="w-4 h-4 text-indigo-400" />
+            <span className="font-medium">Recording Playback</span>
+            {segments.length > 0 && (
+              <span className="text-[11px] text-slate-400 hidden md:inline">
+                (Click a timestamp to jump)
+              </span>
+            )}
+          </div>
+          <audio
+            ref={audioRef}
+            controls
+            preload="metadata"
+            src={audioUrl}
+            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+            className="w-full h-8 text-xs accent-indigo-500"
+          />
+        </div>
+      )}
 
       {/* Search Bar (if segments tab active) */}
       {activeTab === 'segments' && (
@@ -130,17 +185,40 @@ export default function TranscriptViewer({
           <p className="whitespace-pre-wrap selection:bg-indigo-500/25">{transcript}</p>
         ) : (
           <div className="space-y-2">
-            {filteredSegments.map((seg, idx) => (
-              <div
-                key={idx}
-                className="p-3 rounded-xl bg-obsidian-900/70 border border-obsidian-700/80 hover:border-obsidian-600 transition-colors flex items-start space-x-3 text-xs"
-              >
-                <span className="font-mono text-indigo-300 bg-indigo-500/15 px-2 py-0.5 rounded-md border border-indigo-500/25 flex-shrink-0 font-medium">
-                  {formatTimestamp(seg.start)}
-                </span>
-                <span className="text-slate-200 flex-1 leading-relaxed">{seg.text}</span>
-              </div>
-            ))}
+            {filteredSegments.map((seg, idx) => {
+              const isPlayingSegment =
+                currentTime !== null &&
+                currentTime >= Number(seg.start || 0) &&
+                currentTime < Number(seg.end || seg.start + 1);
+
+              return (
+                <div
+                  key={seg.id || idx}
+                  className={`p-3 rounded-xl border transition-colors flex items-start space-x-3 text-xs ${
+                    isPlayingSegment
+                      ? 'bg-indigo-950/40 border-indigo-500/60'
+                      : 'bg-obsidian-900/70 border-obsidian-700/80 hover:border-obsidian-600'
+                  }`}
+                >
+                  {audioUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSeekToSegment(seg.start)}
+                      title={`Play from ${formatTimestamp(seg.start)}`}
+                      className="font-mono text-indigo-300 hover:text-white bg-indigo-500/15 hover:bg-indigo-600/40 px-2 py-0.5 rounded-md border border-indigo-500/30 flex-shrink-0 font-medium inline-flex items-center space-x-1 transition-colors"
+                    >
+                      <Play className="w-2.5 h-2.5 fill-current" />
+                      <span>{formatTimestamp(seg.start)}</span>
+                    </button>
+                  ) : (
+                    <span className="font-mono text-indigo-300 bg-indigo-500/15 px-2 py-0.5 rounded-md border border-indigo-500/25 flex-shrink-0 font-medium">
+                      {formatTimestamp(seg.start)}
+                    </span>
+                  )}
+                  <span className="text-slate-200 flex-1 leading-relaxed">{seg.text}</span>
+                </div>
+              );
+            })}
             {filteredSegments.length === 0 && (
               <p className="text-xs text-slate-400 text-center py-8">No matching transcript segments found.</p>
             )}
@@ -154,6 +232,7 @@ export default function TranscriptViewer({
           Powered by <span className="text-amber-400 font-medium">Groq GPT-OSS 120B</span>
         </div>
         <button
+          type="button"
           onClick={onSummarize}
           disabled={isSummarizing || !transcript}
           className={`w-full sm:w-auto px-5 py-2.5 rounded-xl font-medium text-xs sm:text-sm flex items-center justify-center space-x-2 transition-all shadow-lg ${

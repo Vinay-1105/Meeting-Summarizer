@@ -3,4 +3,5 @@ flask-cors
 groq
 python-dotenv
 flask-sqlalchemy
+pydantic
 gunicorn
