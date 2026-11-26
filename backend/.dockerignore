@@ -1,0 +1,29 @@
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+
+# Virtual environments & caches
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Local databases, backups, and uploaded audio (must never bake into image)
+*.db
+*.sqlite
+*.sqlite3
+instance/
+backups/
+uploads/
+
+# Tests & git
+tests/
+.git/
+.gitignore
+*.log
+*.md

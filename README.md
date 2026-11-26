@@ -1,189 +1,262 @@
-# Meeting Assistant
+# Meeting Assistant (AI Meeting Intelligence Platform)
 
-> An AI-powered full-stack application that transforms recorded meeting audio into accurate transcripts, structured executive summaries, and interactive action items.
-
----
-
-## Overview
-
-Meeting Assistant solves the challenge of information loss and productivity drain caused by long meetings. Instead of manually taking notes or re-listening to hours of audio, teams can upload their conversation recordings and immediately obtain timestamped transcripts, high-impact key decisions, and actionable task lists.
-
-The application is engineered to meet rigorous evaluation standards across four core dimensions:
-1. **Transcription Accuracy**: Cloud-accelerated audio processing using state-of-the-art speech-to-text models.
-2. **Summary Quality**: High-fidelity executive synthesis that extracts decisions and discussion context with precision.
-3. **Prompt Effectiveness**: Structured LLM prompting that accurately isolates task owners and deadlines while ignoring conversational filler words.
-4. **Code Structure & UX**: A modular, decoupled full-stack architecture with an intuitive, tabbed user interface and real-time optimistic state management.
+An AI-powered, single-user portfolio Meeting Intelligence Platform that transforms uploaded meeting audio recordings into timestamped transcripts, multi-perspective structured summaries, persistent action items, cross-meeting analytics, exports (PDF, DOCX, CSV), and grounded follow-up emails.
 
 ---
 
-## Tech Stack
+## 1. Project Overview & Major Features
 
-| Layer | Technologies | Purpose |
-|---|---|---|
-| **Backend** | Python, Flask, Flask-CORS, Flask-SQLAlchemy, SQLite | REST API, database persistence, and file handling |
-| **Transcription** | Groq-hosted Whisper (`whisper-large-v3-turbo`) | High-speed, multilingual speech-to-text inference |
-| **Summarization** | Groq LLM API (`openai/gpt-oss-120b`) | Structured markdown generation with section constraints |
-| **Frontend** | React 18, Vite, Tailwind CSS, `react-markdown`, Lucide Icons | Responsive tabbed interface, dark mode theme, optimistic UI |
-
----
-
-## Features
-
-- **Audio File Ingestion**: Drag-and-drop support for `.mp3`, `.wav`, and `.m4a` files with client-side format/size validation (up to 100MB) and inline audio playback preview.
-- **High-Speed Cloud Transcription**: Transcribes audio using Groq's hosted `whisper-large-v3-turbo` model, outputting full text and timestamped segment breakdowns.
-- **Structured AI Summaries**: Synthesizes meetings into defined sections:
-  - **Executive Summary**: High-level overview of the discussion.
-  - **Key Decisions**: Explicit decisions, policy agreements, and consensus.
-  - **Discussion Highlights & Next Steps**: Collapsible accordions to reduce vertical visual clutter.
-- **Interactive Action Items Checklist**: Dedicated tab that extracts tasks, assignees, and deadlines with toggleable checkboxes and real-time progress tracking (`X of Y Completed`).
-- **Persistent Meeting History**: Local SQLite database storing all past recordings with instant access, optimistic UI updates on upload/delete, and custom deletion confirmation modals.
-- **Timezone Consistency (IST)**: All timestamps across the application are normalized and formatted in Indian Standard Time (`Asia/Kolkata` - `IST`).
-- **Tabbed, Responsive Design**: Optimized 3-tab layout (`Summary`, `Action Items`, `Transcript`) that prevents excessive vertical scrolling across mobile (375px), tablet, and desktop screens.
+- **Audio Upload & Security Validation:** Supports `.mp3`, `.wav`, and `.m4a` files up to **25 MB** with extension, MIME type, and magic-byte signature validation, UUID-prefixed server storage filenames, HTTP byte-range audio streaming (`206` / `416`), and rate limiting (`429`).
+- **Speech-to-Text Transcription:** Transcribes meeting audio via Groq Whisper (`whisper-large-v3-turbo`) and persists timestamped transcript segments in SQLite with audio click-to-seek playback.
+- **Multi-Perspective Structured AI Summaries:** Uses Groq LLM (`openai/gpt-oss-120b`) with Pydantic schema validation across four perspectives (**Executive**, **Technical**, **Business**, **Academic**) plus conservative transcript-anchored proper-noun spelling reconciliation.
+- **Persistent Action Item Management:** Extracts tasks with `assignee`, `priority`, `deadline`, and completion status; supports inline creation, editing, deletion, filtering, and cross-meeting management (**All Action Items**).
+- **Meeting Analytics Dashboard & Task Insights:** SQL-aggregated completion rates, status/priority distributions, daily activity, and `Asia/Kolkata` timezone-aware deadline classification (`overdue`, `due_today`, `upcoming`, `none`).
+- **Professional Exports & Follow-up Emails:** Generates Unicode-safe ReportLab PDF reports, editable `.docx` Word documents, UTF-8 BOM `.csv` task exports, and grounded AI follow-up email drafts.
 
 ---
 
-## Setup Instructions
+## 2. Technology Stack
 
-### Prerequisites
-- **Node.js** (v18 or higher) and **npm**
-- **Python** (v3.9 or higher) and **pip**
-- **Groq API Key**: A free API key from [Groq Console](https://console.groq.com/keys) (powers both Whisper transcription and LLM summarization).
-
----
-
-### Step 1: Clone the Repository
-
-```bash
-git clone https://github.com/Vinay-1105/Meeting-Summarizer.git
-cd Meeting-Summarizer
-```
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React 18, Vite 5, Tailwind CSS 3, `lucide-react`, `react-markdown`, Nginx 1.27 |
+| **Backend** | Python 3.12, Flask 3.1, Flask-SQLAlchemy, Flask-CORS, Flask-Limiter, Pydantic v2, Gunicorn |
+| **Database** | SQLite (with idempotent SQL schema migrations) |
+| **AI Services** | Groq Whisper (`whisper-large-v3-turbo`) & Groq Chat Completions (`openai/gpt-oss-120b`) |
+| **Document Exports** | ReportLab (PDF), `python-docx` (DOCX), Python `csv` (UTF-8 BOM CSV) |
+| **CI/CD & Containers** | Docker, Docker Compose, GitHub Actions |
 
 ---
 
-### Step 2: Backend Setup (Flask API)
+## 3. Prerequisites
 
-1. Navigate to the `backend` directory:
-   ```bash
+### For Local Development (Without Docker)
+- **Python 3.12+** and `pip`
+- **Node.js 22+** (or 18+) and `npm`
+- **Groq API Key** from [Groq Console](https://console.groq.com/keys)
+
+### For Docker Deployment
+- **Docker Engine / Docker Desktop** with **Docker Compose v2+**
+- **Groq API Key** from [Groq Console](https://console.groq.com/keys)
+
+---
+
+## 4. Local Development Setup (Without Docker)
+
+### Windows PowerShell
+
+1. **Create and activate the backend virtual environment:**
+   ```powershell
    cd backend
-   ```
-
-2. Create a Python virtual environment:
-   ```bash
    python -m venv venv
-   ```
-
-3. Activate the virtual environment:
-   - **Windows (PowerShell)**:
-     ```powershell
-     .\venv\Scripts\Activate.ps1
-     ```
-   - **macOS / Linux (bash/zsh)**:
-     ```bash
-     source venv/bin/activate
-     ```
-
-4. Install the backend dependencies:
-   ```bash
+   .\venv\Scripts\Activate.ps1
    pip install -r requirements.txt
    ```
 
-5. Configure environment variables:
-   ```bash
-   cp .env.example .env
+2. **Configure backend environment variables:**
+   ```powershell
+   Copy-Item .env.example .env
    ```
-   Open `backend/.env` in your editor and paste your Groq API key:
-   ```env
-   GROQ_API_KEY=gsk_your_actual_groq_api_key_here
-   FLASK_ENV=development
-   PORT=5000
-   DATABASE_URL=sqlite:///meetings.db
-   ```
+   Edit `backend\.env` and set your real `GROQ_API_KEY`.
 
-6. Start the Flask server:
-   ```bash
+3. **Start the Flask backend (`http://localhost:5000`):**
+   ```powershell
    python app.py
    ```
-   The backend will be running at `http://localhost:5000`.
 
----
-
-### Step 3: Frontend Setup (React + Vite)
-
-1. Open a **new terminal window** and navigate to the `frontend` directory:
-   ```bash
+4. **In a second terminal, install frontend dependencies and start Vite (`http://localhost:3000`):**
+   ```powershell
    cd frontend
-   ```
-
-2. Install the frontend dependencies:
-   ```bash
-   npm install
-   ```
-
-3. Start the development server:
-   ```bash
+   Copy-Item .env.example .env
+   npm ci
    npm run dev
    ```
-   Open your browser and navigate to `http://localhost:3000` (or the URL displayed in the terminal).
+
+### macOS / Linux
+
+```bash
+cd backend && python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # add your GROQ_API_KEY
+python app.py
+```
+
+In a second terminal:
+```bash
+cd frontend && cp .env.example .env && npm ci && npm run dev
+```
 
 ---
 
-## How to Use
+## 5. Docker-Based Setup
 
-```
-┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
-│ 1. Upload Audio │ ────> │ 2. Transcribe   │ ────> │ 3. AI Summary   │
-│ Drag MP3/WAV/M4A│       │ Groq Whisper    │       │ Groq GPT-OSS    │
-└─────────────────┘       └─────────────────┘       └─────────────────┘
-```
+In Docker Compose, the **Nginx** frontend container serves the built React app on port `3000` and reverse-proxies `/api/*` requests over the internal Docker bridge network to the **Gunicorn/Flask** backend container (`backend:5000`). Both containers run as non-root users (`appuser` and `nginx`).
 
-1. **Upload Audio**: Drag and drop an audio file (`.mp3`, `.wav`, `.m4a`) onto the upload zone or browse your files. Verify the audio preview player and click **Proceed to Transcription**.
-2. **Review Transcript**: The application automatically sends the audio to Groq Whisper Turbo. View the transcript as continuous text or explore timestamped segments with built-in search.
-3. **Generate & Explore Summary**: Click **Generate AI Summary** to produce a structured synthesis. Navigate across the three tabs:
-   - **Summary Tab**: Scan the Executive Summary and Key Decisions; expand Discussion Highlights and Next Steps accordions as needed.
-   - **Action Items Tab**: Track task commitments, review assigned owners/deadlines, check off completed items, and export task lists.
-   - **Transcript Tab**: Reference the raw audio transcript, copy to clipboard, or download as a text file.
+1. **Create the root `.env` file from template (Windows PowerShell):**
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   Edit `.env` at the repository root and set `GROQ_API_KEY`.
+
+2. **Build and start containers:**
+   ```powershell
+   docker compose up -d --build
+   ```
+
+3. **Verify container health:**
+   ```powershell
+   docker compose ps
+   curl http://localhost:3000/api/health
+   ```
+
+4. Open **http://localhost:3000** in your browser.
 
 ---
 
-## Demo Video
+## 6. Environment Variable Configuration
 
-Watch the demo video here - https://www.youtube.com/watch?v=Z0_jyGx38oQ 
+### Backend-Only Variables (Private — Never Baked into Frontend Builds)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | *(empty placeholder)* | Groq API key for transcription, summarization, and follow-up email generation. |
+| `REQUIRE_GROQ_KEY` | `false` | If `true`, prevents backend startup when `GROQ_API_KEY` is missing or placeholder. |
+| `FLASK_DEBUG` | `false` | Keep `false` in production; debug mode is disabled by default regardless of `FLASK_ENV`. |
+| `LOG_LEVEL` | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
+| `APP_TIMEZONE` | `Asia/Kolkata` | IANA timezone used for deadline status classification (`overdue`, `due_today`, `upcoming`). |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed browser origins (`*` wildcards are rejected). |
+| `DATABASE_URL` | `sqlite:///meetings.db` *(Compose overrides to `/app/data/db/meetings.db`)* | SQLAlchemy database URI. |
+| `UPLOAD_FOLDER` | `uploads` *(Compose overrides to `/app/data/uploads`)* | Directory for server-generated uploaded audio files. |
+| `MAX_UPLOAD_BYTES` | `26214400` | Maximum audio upload size in bytes (25 MB). |
+| `RATELIMIT_ENABLED` | `true` | Enables Flask-Limiter request throttling. |
+| `RATELIMIT_STORAGE_URI` | `memory://` | Storage backend for Flask-Limiter (`memory://` for single-worker deployment). |
+| `RATE_LIMIT_DEFAULT` / `_UPLOAD` / `_TRANSCRIBE` / `_SUMMARIZE` / `_FOLLOWUP_EMAIL` | `120` / `15` / `10` / `15` / `15 per minute` | Per-route rate limits returning HTTP `429` JSON. |
+
+### Frontend Build-Time & Compose Variables (Public — Safe for Static Bundles)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VITE_API_URL` | `http://localhost:5000` *(Compose build arg sets empty `""`)* | Empty `""` produces same-origin `/api/*` calls routed through Nginx. Never put API keys in `VITE_*`. |
+| `VITE_API_TIMEOUT_MS` | `30000` | Default HTTP request timeout in milliseconds. |
+| `FRONTEND_PORT` | `3000` | Host port mapped to the frontend Nginx container (`:8080`). |
 
 ---
 
-## Project Structure
+## 7. Starting, Stopping & Rebuilding Containers
 
+```powershell
+# Start existing containers in detached mode
+docker compose up -d
+
+# Stop containers while preserving persistent SQLite and upload volumes
+docker compose down
+
+# View live structured backend & Nginx logs
+docker compose logs -f
 ```
-Meeting-Summarizer/
-├── backend/
-│   ├── app.py                  # Flask server, CORS, REST endpoints & Groq API handlers
-│   ├── models.py               # SQLite database schema using Flask-SQLAlchemy
-│   ├── requirements.txt        # Minimal Python dependencies (flask, flask-cors, groq, etc.)
-│   ├── .env.example            # Environment variables template
-│   └── uploads/                # Directory for uploaded audio files (.gitkeep tracked)
-├── frontend/
-│   ├── index.html              # HTML shell with Inter typography & metadata
-│   ├── package.json            # React, Vite, Tailwind CSS, and Lucide dependencies
-│   ├── vite.config.js          # Vite configuration with proxy to Flask (:5000)
-│   ├── tailwind.config.js      # Custom theme (Obsidian dark base, Indigo & Coral accents)
-│   ├── postcss.config.js       # PostCSS configuration for Tailwind
-│   └── src/
-│       ├── main.jsx            # React root entry point
-│       ├── App.jsx             # Main application orchestrator & tab state machine
-│       ├── index.css           # Global Tailwind directives & glassmorphism utilities
-│       ├── components/
-│       │   ├── Navbar.jsx              # Header with tech badges & reset trigger
-│       │   ├── AudioUploader.jsx       # Drag-and-drop audio uploader with preview
-│       │   ├── TranscriptViewer.jsx    # Transcript viewer with search & timestamps
-│       │   ├── SummaryCard.jsx         # Executive brief & Key Decisions with accordions
-│       │   ├── ActionItemsViewer.jsx   # Interactive checklist & progress tracker
-│       │   └── MeetingHistory.jsx      # SQLite meeting sidebar & custom delete modal
-│       └── utils/
-│           └── formatters.js           # IST timezone formatter & markdown sanitizers
-├── .gitignore                  # Excludes venv, node_modules, .env, uploads/*, *.db
-└── README.md                   # Project documentation & evaluation guide
+
+> **Important:** Never run `docker compose down -v` unless you intentionally want to wipe all stored meetings, transcripts, action items, and uploaded audio files.
+
+---
+
+## 8. Rebuilding Containers After Code Changes
+
+```powershell
+docker compose build --no-cache
+docker compose up -d
 ```
+
+Named Docker volumes (`meeting_summarizer_db_data` and `meeting_summarizer_uploads_data`) persist across `docker compose down`, image rebuilds, and container recreations.
+
+---
+
+## 9. How SQLite & Uploaded Audio Persistence Work
+
+- **Backend Image Hygiene:** `backend/.dockerignore` and `.dockerignore` ensure `.env`, `venv/`, `backups/`, `instance/`, `uploads/`, and `*.db` are **never copied** into Docker images.
+- **Persistent Docker Volumes:**
+  - `meeting_summarizer_db_data` mounts at `/app/data/db` (`DATABASE_URL=sqlite:////app/data/db/meetings.db`).
+  - `meeting_summarizer_uploads_data` mounts at `/app/data/uploads` (`UPLOAD_FOLDER=/app/data/uploads`).
+- **Safe Startup Migrations:** `run_schema_migrations()` runs idempotent schema checks on startup (`CREATE TABLE IF NOT EXISTS`, `schema_migrations` tracking) without overwriting or dropping existing records.
+- **Gunicorn Concurrency Note:** The backend container intentionally runs `--workers 1 --threads 4` so SQLite writes stay lock-safe and `memory://` rate-limit buckets are shared consistently across all requests.
+
+---
+
+## 10. Database Backup and Restore Commands
+
+### Backup (Windows PowerShell)
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\backups | Out-Null
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+# Consistent online SQLite backup (safe while container is running)
+docker compose exec -T backend python -c "import sqlite3; src = sqlite3.connect('/app/data/db/meetings.db'); dst = sqlite3.connect('/tmp/meetings_backup.db'); src.backup(dst); dst.close(); src.close()"
+docker compose cp backend:/tmp/meetings_backup.db ".\backups\meetings_$stamp.db"
+docker compose exec -T backend rm -f /tmp/meetings_backup.db
+
+# Backup uploaded audio volume into a compressed archive
+docker run --rm -v meeting_summarizer_uploads_data:/data -v "${PWD}\backups:/backup" alpine tar czf "/backup/uploads_$stamp.tar.gz" -C /data .
+```
+
+### Restore (Windows PowerShell)
+
+```powershell
+# Stop writes before replacing SQLite database and uploads
+docker compose stop backend
+
+docker run --rm -v meeting_summarizer_db_data:/db -v "${PWD}\backups:/backup" alpine sh -c "cp /backup/meetings_YYYYMMDD_HHMMSS.db /db/meetings.db && chown 10001:10001 /db/meetings.db"
+docker run --rm -v meeting_summarizer_uploads_data:/uploads -v "${PWD}\backups:/backup" alpine sh -c "rm -rf /uploads/* && tar xzf /backup/uploads_YYYYMMDD_HHMMSS.tar.gz -C /uploads && chown -R 10001:10001 /uploads"
+
+docker compose start backend
+```
+
+---
+
+## 11. Running Automated Tests
+
+### Backend Tests (Mocked Groq APIs)
+
+```powershell
+.\backend\venv\Scripts\python.exe -B -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8')) for p in pathlib.Path('backend').rglob('*.py') if 'venv' not in p.parts]; print('Backend AST OK')"
+.\backend\venv\Scripts\python.exe -B -m unittest discover -s backend/tests -v
+```
+
+### Frontend Tests & Production Build
+
+```powershell
+cd frontend
+npm test
+npm run build
+```
+
+---
+
+## 12. GitHub Actions CI/CD
+
+Workflow file: [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+
+Triggers automatically on every `push` to `main` and every `pull_request` targeting `main`:
+1. **`backend` job:** Sets up Python 3.12 with pip caching, validates Python AST syntax, and runs `unittest discover` with mocked Groq responses (no real API key required).
+2. **`frontend` job:** Sets up Node.js 22 with npm caching, runs `npm ci`, `npm test`, and verifies `npm run build` with `VITE_API_URL=""`.
+3. **`docker` job:** Runs after both test jobs succeed; validates `docker compose config -q`, builds the backend & frontend images (`push: false`), starts the stack, checks `/healthz`, `/api/health`, `/api/meetings`, and asserts `/app/.env` and `/app/meetings.db` do not exist inside the backend image.
+
+---
+
+## 13. Production Deployment Considerations
+
+- Put a TLS-terminating reverse proxy (HTTPS via Caddy, Nginx, Cloudflare, or a cloud load balancer) in front of port `3000` before exposing publicly.
+- Set `CORS_ORIGINS` strictly to your deployed HTTPS domain (e.g., `https://meetings.yourdomain.com`).
+- Schedule regular off-host backups of `meeting_summarizer_db_data` and `meeting_summarizer_uploads_data`.
+- Monitor container logs and disk growth in `/app/data/uploads`.
+
+---
+
+## 14. Current Limitations
+
+- **Single-User Portfolio Design:** Intentionally omits user authentication, multi-tenancy, and role-based access control. Do not deploy on the open internet for untrusted multi-user access without adding authentication.
+- **Single-Instance SQLite & In-Memory Limits:** Uses SQLite + `memory://` rate limiting with a single Gunicorn worker (`--threads 4`), suitable for personal/team single-node hosting rather than multi-replica horizontal scaling.
+- **Live Groq Verification:** Automated CI and unit tests mock Groq API calls; live audio transcription and summarization still require a valid `GROQ_API_KEY` at runtime.
 
 ## License
 
-Distributed under the MIT License.
+MIT License.

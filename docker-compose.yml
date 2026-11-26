@@ -1,0 +1,74 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: meeting-summarizer-backend
+    restart: unless-stopped
+    environment:
+      # Backend-only secrets & runtime config (never baked into frontend images)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      REQUIRE_GROQ_KEY: ${REQUIRE_GROQ_KEY:-false}
+      FLASK_ENV: ${FLASK_ENV:-production}
+      FLASK_DEBUG: ${FLASK_DEBUG:-false}
+      PORT: 5000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      DATABASE_URL: sqlite:////app/data/db/meetings.db
+      UPLOAD_FOLDER: /app/data/uploads
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-26214400}
+      RATELIMIT_ENABLED: ${RATELIMIT_ENABLED:-true}
+      RATELIMIT_STORAGE_URI: ${RATELIMIT_STORAGE_URI:-memory://}
+      RATE_LIMIT_DEFAULT: ${RATE_LIMIT_DEFAULT:-120 per minute}
+      RATE_LIMIT_UPLOAD: ${RATE_LIMIT_UPLOAD:-15 per minute}
+      RATE_LIMIT_TRANSCRIBE: ${RATE_LIMIT_TRANSCRIBE:-10 per minute}
+      RATE_LIMIT_SUMMARIZE: ${RATE_LIMIT_SUMMARIZE:-15 per minute}
+      RATE_LIMIT_FOLLOWUP_EMAIL: ${RATE_LIMIT_FOLLOWUP_EMAIL:-15 per minute}
+    expose:
+      - "5000"
+    volumes:
+      - meeting_db_data:/app/data/db
+      - meeting_uploads_data:/app/data/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=4).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - app_network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # Empty string routes API calls cleanly through Nginx (/api/* -> backend:5000)
+        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_API_TIMEOUT_MS: ${VITE_API_TIMEOUT_MS:-30000}
+    container_name: meeting-summarizer-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-3000}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - app_network
+
+volumes:
+  meeting_db_data:
+    name: meeting_summarizer_db_data
+  meeting_uploads_data:
+    name: meeting_summarizer_uploads_data
+
+networks:
+  app_network:
+    driver: bridge

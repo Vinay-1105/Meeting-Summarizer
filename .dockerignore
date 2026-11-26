@@ -1,0 +1,17 @@
+.git/
+.github/
+**/.env
+**/.env.*
+!**/.env.example
+**/venv/
+**/.venv/
+**/node_modules/
+**/dist/
+**/__pycache__/
+**/*.pyc
+**/*.db
+**/*.sqlite*
+backend/backups/
+backend/instance/
+backend/uploads/
+instance/

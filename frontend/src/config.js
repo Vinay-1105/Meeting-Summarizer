@@ -1,4 +1,5 @@
-export const API_BASE_URL = (import.meta.env?.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+const rawApiUrl = import.meta.env?.VITE_API_URL;
+export const API_BASE_URL = (rawApiUrl !== undefined ? rawApiUrl : 'http://localhost:5000').replace(/\/+$/, '');
 
 export const API_ENDPOINTS = {
   upload: `${API_BASE_URL}/api/upload`,

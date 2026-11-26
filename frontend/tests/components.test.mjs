@@ -312,6 +312,24 @@ test('API_ENDPOINTS generates expected Phase 1C export and email URLs', async ()
     API_ENDPOINTS.meetingsList({ page: 3, per_page: 10 }),
     'http://localhost:5000/api/meetings?page=3&per_page=10'
   );
+
+  // Relative empty VITE_API_URL enables same-origin Nginx reverse proxy routing in Docker
+  const relResult = await esbuild.build({
+    entryPoints: [configPath],
+    bundle: false,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    define: {
+      'import.meta.env': JSON.stringify({ VITE_API_URL: '' }),
+    },
+  });
+  const relMod = { exports: {} };
+  const relFn = new Function('exports', 'module', relResult.outputFiles[0].text);
+  relFn(relMod.exports, relMod);
+  assert.equal(relMod.exports.API_BASE_URL, '');
+  assert.equal(relMod.exports.API_ENDPOINTS.meetings, '/api/meetings');
+  assert.equal(relMod.exports.API_ENDPOINTS.analytics, '/api/analytics');
 });
 
 test('AnalyticsDashboard renders loading, error, empty, and populated analytics views', async () => {

@@ -92,6 +92,32 @@ def _parse_bool_env(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f'{name} must be a positive integer.') from exc
+    if parsed <= 0:
+        raise RuntimeError(f'{name} must be greater than zero.')
+    return parsed
+
+
+def _ensure_sqlite_parent_dir(db_uri: str) -> None:
+    """Create parent directory for file-backed SQLite URIs if needed without touching existing DB files."""
+    if not db_uri.startswith('sqlite:///'):
+        return
+    raw_path = db_uri[len('sqlite:///'):]
+    if not raw_path or raw_path == ':memory:' or raw_path.startswith('file:'):
+        return
+    sqlite_path = Path(raw_path)
+    # Only auto-create directories when an explicit nested or absolute directory was specified
+    if sqlite_path.is_absolute() or len(sqlite_path.parts) > 1:
+        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+
+
 def _is_debug_mode() -> bool:
     """Keep Flask debug mode disabled by default unless FLASK_DEBUG is explicitly true."""
     return _parse_bool_env('FLASK_DEBUG', default=False)
@@ -436,14 +462,15 @@ def create_app(test_config: dict | None = None) -> Flask:
     """Application factory for the Meeting Summarizer backend."""
     flask_app = Flask(__name__)
 
-    upload_folder = BASE_DIR / 'uploads'
+    upload_folder = Path(os.getenv('UPLOAD_FOLDER', str(BASE_DIR / 'uploads')))
+    max_upload_bytes = _parse_positive_int_env('MAX_UPLOAD_BYTES', MAX_UPLOAD_BYTES)
     db_uri = os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR / 'meetings.db'}")
     if not db_uri or not db_uri.strip():
         raise RuntimeError('DATABASE_URL configuration cannot be empty.')
 
     flask_app.config['DEBUG'] = False
     flask_app.config['UPLOAD_FOLDER'] = str(upload_folder)
-    flask_app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES
+    flask_app.config['MAX_CONTENT_LENGTH'] = max_upload_bytes
     flask_app.config['SQLALCHEMY_DATABASE_URI'] = db_uri
     flask_app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
     flask_app.config['LOG_LEVEL'] = os.getenv('LOG_LEVEL', 'INFO')
@@ -474,6 +501,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         flask_app.logger.error('Invalid APP_TIMEZONE configuration: %s', exc)
         raise RuntimeError(str(exc)) from exc
 
+    if _parse_bool_env('REQUIRE_GROQ_KEY', default=False) and not _get_configured_groq_key():
+        flask_app.logger.error('Missing GROQ_API_KEY while REQUIRE_GROQ_KEY=true')
+        raise RuntimeError('GROQ_API_KEY must be configured when REQUIRE_GROQ_KEY=true.')
+
+    if not flask_app.config.get('TESTING') and not _get_configured_groq_key():
+        flask_app.logger.warning('GROQ_API_KEY is not configured; transcription and AI summary endpoints will return HTTP 500 until set.')
+
+    _ensure_sqlite_parent_dir(flask_app.config['SQLALCHEMY_DATABASE_URI'])
     Path(flask_app.config['UPLOAD_FOLDER']).mkdir(parents=True, exist_ok=True)
 
     cors_origins = flask_app.config.get('CORS_ORIGINS') or _parse_cors_origins()
@@ -579,6 +614,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
     @flask_app.route('/api/health', methods=['GET'])
     def health_check():
         """Health check endpoint reporting non-sensitive runtime status."""
+        max_bytes = int(flask_app.config.get('MAX_CONTENT_LENGTH') or MAX_UPLOAD_BYTES)
         return jsonify({
             'status': 'healthy',
             'service': 'Meeting Summarizer Backend',
@@ -587,7 +623,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
             'groq_model': SUMMARIZATION_MODEL,
             'groq_configured': bool(_get_configured_groq_key()),
             'timezone': os.getenv('APP_TIMEZONE', 'Asia/Kolkata'),
-            'max_upload_mb': MAX_UPLOAD_BYTES // (1024 * 1024),
+            'max_upload_mb': max_bytes // (1024 * 1024),
         }), 200
 
     @flask_app.route('/api/upload', methods=['POST'])
