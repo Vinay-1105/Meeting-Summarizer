@@ -1,3 +1,4 @@
+import csv
 import io
 import json
 import os
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
+from docx import Document
 from groq import APITimeoutError, AuthenticationError, RateLimitError
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -17,7 +19,10 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import ai_service  # noqa: E402
+import analytics_service  # noqa: E402
 import app as backend_app  # noqa: E402
+import export_service  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 from migrations import run_schema_migrations  # noqa: E402
 from models import ActionItem, Meeting, MeetingSummary, TranscriptSegment, db  # noqa: E402
 
@@ -740,6 +745,537 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         detail = self.client.get(f'/api/meetings/{meeting_id}').get_json()
         self.assertEqual(detail['action_items'], [])
         self.assertTrue(detail['has_audio'])
+
+    def test_pdf_docx_csv_exports_isolation_and_edge_cases(self):
+        # Meeting A: Unicode title, special characters in tasks, two summary perspectives
+        id_a = self._upload_sample('मीटिंग_A.mp3', b'audio-a').get_json()['meeting_id']
+        id_b = self._upload_sample('Secret_Meeting_B.mp3', b'audio-b').get_json()['meeting_id']
+
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.side_effect = [
+            SimpleNamespace(
+                text='Discussed roadmap, "quoted" specs, and deadlines.',
+                segments=[SimpleNamespace(start=0.0, end=2.0, text='Discussed roadmap.')],
+                language='en',
+                duration=2.0,
+            ),
+            SimpleNamespace(
+                text='Confidential Meeting B discussion.',
+                segments=[SimpleNamespace(start=0.0, end=2.0, text='Confidential B.')],
+                language='en',
+                duration=2.0,
+            ),
+        ]
+        mock_client.chat.completions.create.side_effect = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=_make_summary_json(
+                                overview='Executive overview for Meeting A.',
+                                decisions=['Approved Q4 budget'],
+                                highlights=['Reviewed API stability'],
+                                next_steps=['Reconvene next Monday'],
+                                action_items=[
+                                    {
+                                        'description': 'Prepare "Q4, Ops"\nreport — मीटिंग',
+                                        'assignee': 'Mira',
+                                        'priority': 'high',
+                                        'deadline': 'Friday',
+                                    },
+                                ],
+                            )
+                        )
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=_make_summary_json(
+                                overview='Technical deep dive for Meeting A.',
+                                decisions=['Use SQLite WAL / ReportLab'],
+                                highlights=['PDF pagination check'],
+                                next_steps=['Benchmark export latency'],
+                            )
+                        )
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=_make_summary_json(
+                                overview='Meeting B secret summary.',
+                                action_items=[
+                                    {
+                                        'description': 'Meeting B Private Task',
+                                        'assignee': 'Karan',
+                                        'priority': 'low',
+                                        'deadline': 'TBD',
+                                    }
+                                ],
+                            )
+                        )
+                    )
+                ]
+            ),
+        ]
+
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.client.post('/api/transcribe', json={'meeting_id': id_a})
+            self.client.post('/api/transcribe', json={'meeting_id': id_b})
+
+            # Before summarizing, PDF/DOCX/email must fail gracefully (never return blank PDF)
+            no_sum_pdf = self.client.get(f'/api/meetings/{id_a}/export/pdf')
+            self.assertEqual(no_sum_pdf.status_code, 400)
+            self.assertIn('No Executive summary', no_sum_pdf.get_json()['error'])
+
+            self.client.post('/api/summarize', json={'meeting_id': id_a, 'summary_type': 'executive'})
+            self.client.post('/api/summarize', json={'meeting_id': id_a, 'summary_type': 'technical'})
+            self.client.post('/api/summarize', json={'meeting_id': id_b, 'summary_type': 'executive'})
+
+        # Add a manual task containing commas, quotes, newlines, and Unicode + extra tasks for multi-page PDF
+        self.client.post(
+            f'/api/meetings/{id_a}/action-items',
+            json={
+                'description': 'Line 1, "quoted"\nLine 2 — मीटिंग',
+                'assignee': 'Karan',
+                'priority': 'low',
+                'deadline': 'Monday',
+            },
+        )
+        for idx in range(18):
+            self.client.post(
+                f'/api/meetings/{id_a}/action-items',
+                json={
+                    'description': f'Follow-up deliverable #{idx + 1} for rollout verification',
+                    'assignee': 'Team',
+                    'priority': 'medium',
+                    'deadline': 'Next Sprint',
+                },
+            )
+
+        # 1. Valid PDF export for selected Technical perspective
+        pdf_res = self.client.get(f'/api/meetings/{id_a}/export/pdf?summary_type=technical')
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertEqual(pdf_res.mimetype, 'application/pdf')
+        self.assertTrue(pdf_res.data.startswith(b'%PDF-'))
+        self.assertIn('technical_summary.pdf', pdf_res.headers.get('Content-Disposition', ''))
+
+        # Ungenerated perspective returns 400 JSON
+        missing_persp = self.client.get(f'/api/meetings/{id_a}/export/pdf?summary_type=academic')
+        self.assertEqual(missing_persp.status_code, 400)
+
+        # 2. Valid DOCX export containing Technical perspective and isolated from Meeting B
+        docx_res = self.client.get(f'/api/meetings/{id_a}/export/docx?summary_type=technical')
+        self.assertEqual(docx_res.status_code, 200)
+        self.assertIn('wordprocessingml.document', docx_res.mimetype)
+        parsed_doc = Document(io.BytesIO(docx_res.data))
+        doc_text = '\n'.join(p.text for p in parsed_doc.paragraphs)
+        table_text = '\n'.join(cell.text for t in parsed_doc.tables for row in t.rows for cell in row.cells)
+        self.assertIn('Technical Summary', doc_text)
+        self.assertIn('Use SQLite WAL / ReportLab', doc_text)
+        self.assertIn('Prepare "Q4, Ops"', table_text)
+        self.assertNotIn('Meeting B Private Task', doc_text + table_text)
+        self.assertNotIn('Secret_Meeting_B', doc_text + table_text)
+
+        # 3. CSV export with UTF-8 BOM, commas, quotes, newlines, Unicode, and isolation
+        csv_res = self.client.get(f'/api/meetings/{id_a}/export/csv')
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertTrue(csv_res.data.startswith(b'\xef\xbb\xbf'))
+        decoded_csv = csv_res.data.decode('utf-8-sig')
+        rows = list(csv.reader(io.StringIO(decoded_csv)))
+        self.assertEqual(
+            rows[0],
+            [
+                'Meeting ID', 'Meeting Title', 'Task ID', 'Task Description',
+                'Assignee', 'Priority', 'Deadline', 'Completion Status',
+                'Created At', 'Updated At',
+            ],
+        )
+        self.assertEqual(len(rows), 21)  # 1 header + 20 Meeting A items (never Meeting B)
+        self.assertEqual(rows[1][0], str(id_a))
+        self.assertEqual(rows[1][1], 'मीटिंग_A.mp3')
+        self.assertEqual(rows[1][3], 'Prepare "Q4, Ops" report — मीटिंग')
+        self.assertEqual(rows[1][4], 'Mira')
+        self.assertEqual(rows[1][5], 'High')
+        self.assertEqual(rows[2][3], 'Line 1, "quoted"\nLine 2 — मीटिंग')
+        self.assertNotIn('Meeting B Private Task', decoded_csv)
+
+        # 4. Invalid meeting ID & invalid summary type
+        self.assertEqual(self.client.get('/api/meetings/9999/export/pdf').status_code, 404)
+        self.assertEqual(self.client.get('/api/meetings/9999/export/docx').status_code, 404)
+        self.assertEqual(self.client.get('/api/meetings/9999/export/csv').status_code, 404)
+        self.assertEqual(self.client.get(f'/api/meetings/{id_a}/export/docx?summary_type=invalid').status_code, 400)
+
+    def test_empty_action_items_exports_and_followup_email_generation(self):
+        upload_res = self._upload_sample('no_tasks_sync.mp3', b'audio-bytes')
+        meeting_id = upload_res.get_json()['meeting_id']
+
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.return_value = SimpleNamespace(
+            text='Quick status update with no assigned action items.',
+            segments=[],
+            language='en',
+            duration=2.0,
+        )
+        mock_client.chat.completions.create.side_effect = [
+            # Summary with 0 action items
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=_make_summary_json(
+                                overview='Informational status check.',
+                                decisions=['Keep current sprint scope'],
+                                action_items=[],
+                            )
+                        )
+                    )
+                ]
+            ),
+            # Valid structured follow-up email
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps({
+                                'subject': 'Follow-up: Status Sync Recap',
+                                'greeting': 'Hi team,',
+                                'opening': 'Thank you for joining today’s quick status sync.',
+                                'meeting_recap': 'We reviewed current sprint progress and confirmed scope remains unchanged.',
+                                'key_decisions': ['Confirmed: Keep current sprint scope'],
+                                'action_items': [],
+                                'closing': 'Please reply if you have any questions.',
+                                'sign_off': 'Best regards,',
+                            })
+                        )
+                    )
+                ]
+            ),
+            # Malformed AI output on regenerate
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content='{"subject": "Incomplete JSON"'))
+                ]
+            ),
+        ]
+
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.client.post('/api/transcribe', json={'meeting_id': meeting_id})
+            self.client.post('/api/summarize', json={'meeting_id': meeting_id})
+
+            # PDF and DOCX still succeed cleanly with 0 action items
+            self.assertEqual(self.client.get(f'/api/meetings/{meeting_id}/export/pdf').status_code, 200)
+            self.assertEqual(self.client.get(f'/api/meetings/{meeting_id}/export/docx').status_code, 200)
+
+            # CSV returns informative error when no action items exist
+            empty_csv = self.client.get(f'/api/meetings/{meeting_id}/export/csv')
+            self.assertEqual(empty_csv.status_code, 400)
+            self.assertIn('no action items', empty_csv.get_json()['error'].lower())
+
+            # Follow-up email returns validated structured JSON + rendered body
+            email_res = self.client.post(
+                f'/api/meetings/{meeting_id}/follow-up-email',
+                json={'summary_type': 'executive'},
+            )
+            self.assertEqual(email_res.status_code, 200)
+            email_data = email_res.get_json()
+            self.assertEqual(email_data['subject'], 'Follow-up: Status Sync Recap')
+            self.assertEqual(email_data['email']['action_items'], [])
+            self.assertIn('Keep current sprint scope', email_data['email_body'])
+            self.assertIn('No action items were assigned', email_data['email_body'])
+
+            # Malformed LLM output returns 502 JSON safely
+            bad_email = self.client.post(f'/api/meetings/{meeting_id}/follow-up-email', json={})
+            self.assertEqual(bad_email.status_code, 502)
+            self.assertIn('error', bad_email.get_json())
+
+        # Missing meeting ID for follow-up email
+        self.assertEqual(self.client.post('/api/meetings/9999/follow-up-email', json={}).status_code, 404)
+
+    def test_pdf_unicode_punctuation_normalization_and_rendering(self):
+        # Verify problematic punctuation (U+2011 non-breaking hyphen, U+202F narrow space, en-dash, emoji)
+        # normalizes cleanly for both TrueType fonts and built-in Helvetica fallback without losing letters.
+        sample = 'Peak hours 6\u20118\u202fp.m. using queue\u2011based retry & memory\u2011leak fix \u2014 ✅ Amplitude’s API'
+        normalized_helv = export_service.normalize_pdf_text(sample, 'Helvetica')
+        self.assertNotIn('\u2011', normalized_helv)
+        self.assertNotIn('\u202f', normalized_helv)
+        self.assertNotIn('?', normalized_helv)
+        self.assertIn('6-8 p.m.', normalized_helv)
+        self.assertIn('queue-based', normalized_helv)
+        self.assertIn('memory-leak', normalized_helv)
+        self.assertIn('[Done]', normalized_helv)
+        self.assertIn("Amplitude's", normalized_helv)
+
+        upload_res = self._upload_sample('unicode_punct.mp3', b'audio-bytes')
+        meeting_id = upload_res.get_json()['meeting_id']
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.return_value = SimpleNamespace(
+            text='Payment gateways throttle at 6 to 8 p.m. Need queue-based retry and memory-leak fix.',
+            segments=[],
+            language='en',
+            duration=2.0,
+        )
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=_make_summary_json(
+                            overview='Addressed 6\u20118\u202fp.m. rate limits.',
+                            decisions=['Adopt queue\u2011based retry for memory\u2011leak stability'],
+                            highlights=['Peak traffic window 6\u20138\u202fp.m.'],
+                            next_steps=['Follow up with Amplitude'],
+                            action_items=[
+                                {
+                                    'description': 'Deploy queue\u2011based retry & memory\u2011leak patch',
+                                    'assignee': 'Mira',
+                                    'priority': 'high',
+                                    'deadline': 'Friday',
+                                }
+                            ],
+                        )
+                    )
+                )
+            ]
+        )
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.client.post('/api/transcribe', json={'meeting_id': meeting_id})
+            self.client.post('/api/summarize', json={'meeting_id': meeting_id})
+
+        pdf_res = self.client.get(f'/api/meetings/{meeting_id}/export/pdf')
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertTrue(pdf_res.data.startswith(b'%PDF-'))
+
+    def test_summary_spelling_consistency_fixes_typos_without_rewriting_valid_terms(self):
+        transcript = (
+            'Meera compared Mixpanel and Amplitude. '
+            'Mira will finish the queue fix by Friday, and Terran will review Mondays.'
+        )
+        # Single-edit typo of transcript proper noun 'Amplitude' -> fixed safely
+        fixed = ai_service.reconcile_transcript_spelling(
+            'Next Steps: Follow up with Amplitide sales team.',
+            transcript,
+        )
+        self.assertEqual(fixed, 'Next Steps: Follow up with Amplitude sales team.')
+
+        # Safety checks: short names (Mira/Meera), plural inflections (Monday/Mondays),
+        # and ordinary lowercase words must NOT be rewritten
+        unchanged = ai_service.reconcile_transcript_spelling(
+            'Mira and Meera met on Monday to test the server and design flow.',
+            transcript,
+        )
+        self.assertEqual(
+            unchanged,
+            'Mira and Meera met on Monday to test the server and design flow.',
+        )
+
+        # End-to-end mocked summary generation corrects 'Amplitide' before saving & exporting
+        upload_res = self._upload_sample('spelling_check.mp3', b'audio-bytes')
+        meeting_id = upload_res.get_json()['meeting_id']
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.return_value = SimpleNamespace(
+            text=transcript,
+            segments=[],
+            language='en',
+            duration=2.0,
+        )
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=_make_summary_json(
+                            overview='Selected Amplitude for analytics.',
+                            decisions=['Proceed with Amplitude'],
+                            next_steps=['Reach out to Amplitide sales team'],
+                            action_items=[
+                                {
+                                    'description': 'Contact Amplitide sales',
+                                    'assignee': 'Meera',
+                                    'priority': 'medium',
+                                    'deadline': 'Friday',
+                                }
+                            ],
+                        )
+                    )
+                )
+            ]
+        )
+
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.client.post('/api/transcribe', json={'meeting_id': meeting_id})
+            sum_res = self.client.post('/api/summarize', json={'meeting_id': meeting_id})
+
+        sum_data = sum_res.get_json()
+        self.assertNotIn('Amplitide', sum_data['summary'])
+        self.assertIn('Amplitude', sum_data['summary'])
+        self.assertEqual(sum_data['action_items'][0]['description'], 'Contact Amplitude sales')
+
+    def test_analytics_empty_and_zero_action_items_cases(self):
+        # 1. Zero meetings
+        empty_res = self.client.get('/api/analytics')
+        self.assertEqual(empty_res.status_code, 200)
+        empty_data = empty_res.get_json()
+        self.assertEqual(empty_data['summary']['total_meetings'], 0)
+        self.assertEqual(empty_data['summary']['total_action_items'], 0)
+        self.assertEqual(empty_data['summary']['completed_action_items'], 0)
+        self.assertEqual(empty_data['summary']['pending_action_items'], 0)
+        self.assertEqual(empty_data['summary']['overdue_action_items'], 0)
+        self.assertEqual(empty_data['summary']['completion_percentage'], 0.0)
+        self.assertEqual(empty_data['meeting_activity'], [])
+        self.assertEqual(empty_data['per_meeting_insights'], [])
+
+        # 2. Meeting exists but has zero action items
+        upload_res = self._upload_sample('no_tasks.mp3', b'audio-bytes')
+        meeting_id = upload_res.get_json()['meeting_id']
+        res_no_tasks = self.client.get('/api/analytics')
+        self.assertEqual(res_no_tasks.status_code, 200)
+        data_no_tasks = res_no_tasks.get_json()
+        self.assertEqual(data_no_tasks['summary']['total_meetings'], 1)
+        self.assertEqual(data_no_tasks['summary']['total_action_items'], 0)
+        self.assertEqual(data_no_tasks['summary']['completion_percentage'], 0.0)
+        self.assertEqual(len(data_no_tasks['per_meeting_insights']), 1)
+        self.assertEqual(data_no_tasks['per_meeting_insights'][0]['meeting_id'], meeting_id)
+        self.assertEqual(data_no_tasks['per_meeting_insights'][0]['total'], 0)
+
+    def test_analytics_metrics_global_action_items_filtering_and_updates(self):
+        today_str = datetime.now(timezone.utc).date().isoformat()
+        id_a = self._upload_sample('Alpha_Product_Sync.mp3', b'audio-a').get_json()['meeting_id']
+        id_b = self._upload_sample('Beta_Infra_Review.mp3', b'audio-b').get_json()['meeting_id']
+
+        # Meeting A: 1 completed (past date -> NOT overdue), 1 pending overdue, 1 pending due today
+        t1 = self.client.post(
+            f'/api/meetings/{id_a}/action-items',
+            json={
+                'description': 'Finalize Amplitude pricing',
+                'assignee': 'Mira',
+                'priority': 'high',
+                'deadline': '2020-01-10',
+                'is_completed': True,
+            },
+        ).get_json()['action_item']['id']
+        t2 = self.client.post(
+            f'/api/meetings/{id_a}/action-items',
+            json={
+                'description': 'Fix payment gateway queue',
+                'assignee': 'Mira',
+                'priority': 'high',
+                'deadline': '2020-02-01',
+                'is_completed': False,
+            },
+        ).get_json()['action_item']['id']
+        t3 = self.client.post(
+            f'/api/meetings/{id_a}/action-items',
+            json={
+                'description': 'Share dark mode estimate',
+                'assignee': 'Terran',
+                'priority': 'medium',
+                'deadline': today_str,
+                'is_completed': False,
+            },
+        ).get_json()['action_item']['id']
+
+        # Meeting B: 1 pending upcoming task
+        t4 = self.client.post(
+            f'/api/meetings/{id_b}/action-items',
+            json={
+                'description': 'Upgrade SQLite backups',
+                'assignee': 'Karan',
+                'priority': 'low',
+                'deadline': '2099-12-31',
+                'is_completed': False,
+            },
+        ).get_json()['action_item']['id']
+
+        # Verify analytics totals (2 meetings, 4 tasks: 1 completed, 3 pending, 1 overdue, 25.0%)
+        analytics_res = self.client.get('/api/analytics')
+        self.assertEqual(analytics_res.status_code, 200)
+        analytics = analytics_res.get_json()
+        self.assertEqual(analytics['summary'], {
+            'total_meetings': 2,
+            'total_action_items': 4,
+            'completed_action_items': 1,
+            'pending_action_items': 3,
+            'overdue_action_items': 1,
+            'completion_percentage': 25.0,
+        })
+        prio_map = {p['priority']: p['count'] for p in analytics['priority_distribution']}
+        self.assertEqual(prio_map, {'high': 2, 'medium': 1, 'low': 1})
+        self.assertEqual(len(analytics['meeting_activity']), 1)
+        self.assertEqual(analytics['meeting_activity'][0]['count'], 2)
+
+        # Verify per-meeting task insights isolation
+        detail_a = self.client.get(f'/api/meetings/{id_a}').get_json()
+        detail_b = self.client.get(f'/api/meetings/{id_b}').get_json()
+        self.assertEqual(detail_a['task_insights'], {
+            'total': 3,
+            'completed': 1,
+            'pending': 2,
+            'overdue': 1,
+            'completion_percentage': 33.3,
+        })
+        self.assertEqual(detail_b['task_insights'], {
+            'total': 1,
+            'completed': 0,
+            'pending': 1,
+            'overdue': 0,
+            'completion_percentage': 0.0,
+        })
+
+        # Global action items filters & search
+        all_items = self.client.get('/api/action-items').get_json()
+        self.assertEqual(all_items['total_count'], 4)
+        self.assertEqual(all_items['filtered_count'], 4)
+        self.assertEqual(set(all_items['assignees']), {'Karan', 'Mira', 'Terran'})
+
+        overdue_items = self.client.get('/api/action-items?deadline=overdue').get_json()
+        self.assertEqual([i['id'] for i in overdue_items['items']], [t2])
+
+        due_today_items = self.client.get('/api/action-items?deadline=due_today').get_json()
+        self.assertEqual([i['id'] for i in due_today_items['items']], [t3])
+
+        upcoming_items = self.client.get('/api/action-items?deadline=upcoming').get_json()
+        self.assertEqual([i['id'] for i in upcoming_items['items']], [t4])
+
+        combined = self.client.get('/api/action-items?status=pending&priority=high&assignee=Mira').get_json()
+        self.assertEqual([i['id'] for i in combined['items']], [t2])
+
+        search_title = self.client.get('/api/action-items?q=Beta_Infra').get_json()
+        self.assertEqual([i['id'] for i in search_title['items']], [t4])
+
+        search_desc = self.client.get('/api/action-items?q=Amplitude').get_json()
+        self.assertEqual([i['id'] for i in search_desc['items']], [t1])
+
+        # Invalid filter parameters return 400 JSON
+        self.assertEqual(self.client.get('/api/action-items?status=unknown').status_code, 400)
+        self.assertEqual(self.client.get('/api/action-items?priority=urgent').status_code, 400)
+        self.assertEqual(self.client.get('/api/action-items?deadline=soon').status_code, 400)
+        self.assertEqual(self.client.get('/api/action-items?meeting_id=abc').status_code, 400)
+
+        # Updating task status & fields persists and updates analytics
+        upd = self.client.patch(
+            f'/api/meetings/{id_a}/action-items/{t2}',
+            json={'is_completed': True, 'priority': 'low', 'assignee': 'Meera'},
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.get_json()['task_insights']['overdue'], 0)
+        self.assertEqual(upd.get_json()['task_insights']['completed'], 2)
+
+        analytics_after = self.client.get('/api/analytics').get_json()
+        self.assertEqual(analytics_after['summary']['completed_action_items'], 2)
+        self.assertEqual(analytics_after['summary']['overdue_action_items'], 0)
+        self.assertEqual(analytics_after['summary']['completion_percentage'], 50.0)
 
 
 if __name__ == '__main__':

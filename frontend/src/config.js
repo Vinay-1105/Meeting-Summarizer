@@ -9,4 +9,21 @@ export const API_ENDPOINTS = {
   meetingAudio: (id) => `${API_BASE_URL}/api/meetings/${id}/audio`,
   meetingActionItems: (meetingId) => `${API_BASE_URL}/api/meetings/${meetingId}/action-items`,
   actionItemById: (meetingId, itemId) => `${API_BASE_URL}/api/meetings/${meetingId}/action-items/${itemId}`,
+  exportPdf: (id, summaryType = 'executive') =>
+    `${API_BASE_URL}/api/meetings/${id}/export/pdf?summary_type=${encodeURIComponent(summaryType)}`,
+  exportDocx: (id, summaryType = 'executive') =>
+    `${API_BASE_URL}/api/meetings/${id}/export/docx?summary_type=${encodeURIComponent(summaryType)}`,
+  exportCsv: (id) => `${API_BASE_URL}/api/meetings/${id}/export/csv`,
+  followUpEmail: (id) => `${API_BASE_URL}/api/meetings/${id}/follow-up-email`,
+  analytics: `${API_BASE_URL}/api/analytics`,
+  globalActionItems: (params = {}) => {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== '' && value !== 'all') {
+        query.set(key, String(value));
+      }
+    });
+    const qs = query.toString();
+    return qs ? `${API_BASE_URL}/api/action-items?${qs}` : `${API_BASE_URL}/api/action-items`;
+  },
 };

@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
 from groq import (
     APIConnectionError,
@@ -19,6 +19,7 @@ from groq import (
 )
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import selectinload
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.utils import secure_filename
 
@@ -27,8 +28,25 @@ from ai_service import (
     GROQ_TIMEOUT_SECONDS,
     SUMMARIZATION_MODEL,
     WHISPER_MODEL,
+    generate_followup_email,
     generate_structured_summary,
     normalize_summary_type,
+)
+from analytics_service import (
+    ALLOWED_DEADLINE_FILTERS,
+    ALLOWED_PRIORITY_FILTERS,
+    ALLOWED_STATUS_FILTERS,
+    build_analytics_payload,
+    classify_deadline,
+    compute_task_metrics,
+    query_global_action_items,
+)
+from export_service import (
+    ExportDataError,
+    generate_action_items_csv,
+    generate_meeting_docx,
+    generate_meeting_pdf,
+    resolve_meeting_summary_data,
 )
 from migrations import run_schema_migrations
 from models import ActionItem, Meeting, MeetingSummary, TranscriptSegment, db
@@ -240,7 +258,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     Path(flask_app.config['UPLOAD_FOLDER']).mkdir(parents=True, exist_ok=True)
 
     cors_origins = flask_app.config.get('CORS_ORIGINS') or _parse_cors_origins()
-    CORS(flask_app, resources={r'/api/*': {'origins': cors_origins}})
+    CORS(
+        flask_app,
+        resources={r'/api/*': {'origins': cors_origins}},
+        expose_headers=['Content-Disposition'],
+    )
 
     db.init_app(flask_app)
     with flask_app.app_context():
@@ -671,7 +693,10 @@ def _register_routes(flask_app: Flask) -> None:
                 ),
             }
             if meeting:
-                response_payload['meeting'] = meeting.to_dict(include_details=True)
+                meeting_dict = meeting.to_dict(include_details=True)
+                meeting_dict['task_insights'] = compute_task_metrics(meeting.action_items)
+                response_payload['meeting'] = meeting_dict
+                response_payload['task_insights'] = meeting_dict['task_insights']
 
             return jsonify(response_payload), 200
 
@@ -690,18 +715,79 @@ def _register_routes(flask_app: Flask) -> None:
 
     @flask_app.route('/api/meetings', methods=['GET'])
     def list_meetings():
-        """Retrieve list of all meetings recorded in the SQLite database."""
-        stmt = db.select(Meeting).order_by(Meeting.created_at.desc())
+        """Retrieve list of all meetings recorded in the SQLite database with task insights."""
+        stmt = (
+            db.select(Meeting)
+            .options(selectinload(Meeting.action_items))
+            .order_by(Meeting.created_at.desc())
+        )
         meetings = db.session.execute(stmt).scalars().all()
-        return jsonify([meeting.to_dict() for meeting in meetings]), 200
+        results = []
+        for meeting in meetings:
+            item = meeting.to_dict()
+            item['task_insights'] = compute_task_metrics(meeting.action_items)
+            results.append(item)
+        return jsonify(results), 200
 
     @flask_app.route('/api/meetings/<int:meeting_id>', methods=['GET'])
     def get_meeting(meeting_id: int):
-        """Retrieve complete details (including segments, summaries, and action items) for a meeting."""
+        """Retrieve complete details (including segments, summaries, action items, and insights) for a meeting."""
         meeting = db.session.get(Meeting, meeting_id)
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
-        return jsonify(meeting.to_dict(include_details=True)), 200
+        payload = meeting.to_dict(include_details=True)
+        payload['task_insights'] = compute_task_metrics(meeting.action_items)
+        return jsonify(payload), 200
+
+    @flask_app.route('/api/analytics', methods=['GET'])
+    def get_analytics():
+        """Return backend-computed meeting and action-item analytics across SQLite records."""
+        try:
+            payload = build_analytics_payload()
+            return jsonify(payload), 200
+        except SQLAlchemyError:
+            flask_app.logger.exception('Database error computing analytics')
+            return jsonify({'error': 'Failed to compute meeting analytics.'}), 500
+
+    @flask_app.route('/api/action-items', methods=['GET'])
+    def list_global_action_items():
+        """Retrieve action items across all meetings with filtering and search."""
+        status = (request.args.get('status') or 'all').strip().lower()
+        priority = (request.args.get('priority') or 'all').strip().lower()
+        assignee = (request.args.get('assignee') or 'all').strip()
+        deadline = (request.args.get('deadline') or 'all').strip().lower()
+        search_query = (request.args.get('q') or '').strip()
+        raw_meeting_id = request.args.get('meeting_id')
+
+        if status not in ALLOWED_STATUS_FILTERS:
+            return jsonify({'error': f"Invalid status filter '{status}'. Allowed: all, pending, completed."}), 400
+        if priority not in ALLOWED_PRIORITY_FILTERS:
+            return jsonify({'error': f"Invalid priority filter '{priority}'. Allowed: all, low, medium, high."}), 400
+        if deadline not in ALLOWED_DEADLINE_FILTERS:
+            return jsonify({'error': f"Invalid deadline filter '{deadline}'. Allowed: all, overdue, due_today, upcoming."}), 400
+
+        meeting_id = None
+        if raw_meeting_id not in (None, ''):
+            try:
+                meeting_id = int(raw_meeting_id)
+                if meeting_id <= 0:
+                    raise ValueError
+            except ValueError:
+                return jsonify({'error': 'meeting_id must be a positive integer.'}), 400
+
+        try:
+            payload = query_global_action_items(
+                status=status,
+                priority=priority,
+                assignee=assignee,
+                deadline=deadline,
+                search_query=search_query,
+                meeting_id=meeting_id,
+            )
+            return jsonify(payload), 200
+        except SQLAlchemyError:
+            flask_app.logger.exception('Database error listing global action items')
+            return jsonify({'error': 'Failed to load action items.'}), 500
 
     @flask_app.route('/api/meetings/<int:meeting_id>/audio', methods=['GET'])
     def stream_meeting_audio(meeting_id: int):
@@ -762,9 +848,16 @@ def _register_routes(flask_app: Flask) -> None:
             flask_app.logger.exception('Database error creating action item for meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to create action item.'}), 500
 
+        db.session.refresh(meeting)
+        item_payload = item.to_dict()
+        d_status = classify_deadline(item.deadline, is_completed=bool(item.is_completed))
+        item_payload['deadline_status'] = d_status
+        item_payload['is_overdue'] = d_status == 'overdue'
+
         return jsonify({
             'message': 'Action item created successfully',
-            'action_item': item.to_dict(),
+            'action_item': item_payload,
+            'task_insights': compute_task_metrics(meeting.action_items),
         }), 201
 
     @flask_app.route('/api/meetings/<int:meeting_id>/action-items/<int:item_id>', methods=['PATCH'])
@@ -799,9 +892,16 @@ def _register_routes(flask_app: Flask) -> None:
             flask_app.logger.exception('Database error updating action_item=%s', item_id)
             return jsonify({'error': 'Failed to update action item.'}), 500
 
+        db.session.refresh(meeting)
+        item_payload = item.to_dict()
+        d_status = classify_deadline(item.deadline, is_completed=bool(item.is_completed))
+        item_payload['deadline_status'] = d_status
+        item_payload['is_overdue'] = d_status == 'overdue'
+
         return jsonify({
             'message': 'Action item updated successfully',
-            'action_item': item.to_dict(),
+            'action_item': item_payload,
+            'task_insights': compute_task_metrics(meeting.action_items),
         }), 200
 
     @flask_app.route('/api/meetings/<int:meeting_id>/action-items/<int:item_id>', methods=['DELETE'])
@@ -829,7 +929,133 @@ def _register_routes(flask_app: Flask) -> None:
             flask_app.logger.exception('Database error deleting action_item=%s', item_id)
             return jsonify({'error': 'Failed to delete action item.'}), 500
 
-        return jsonify({'message': 'Action item deleted successfully'}), 200
+        db.session.refresh(meeting)
+        return jsonify({
+            'message': 'Action item deleted successfully',
+            'task_insights': compute_task_metrics(meeting.action_items),
+        }), 200
+
+    @flask_app.route('/api/meetings/<int:meeting_id>/export/pdf', methods=['GET'])
+    def export_meeting_pdf(meeting_id: int):
+        """Export a meeting summary and action items as a formatted PDF document."""
+        meeting = db.session.get(Meeting, meeting_id)
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        summary_type = request.args.get('summary_type')
+        try:
+            pdf_bytes, download_name = generate_meeting_pdf(meeting, summary_type)
+        except ExportDataError as exc:
+            return jsonify({'error': str(exc)}), exc.status_code
+        except Exception:
+            flask_app.logger.exception('Failed to generate PDF export for meeting_id=%s', meeting_id)
+            return jsonify({'error': 'Failed to generate PDF export.'}), 500
+
+        return Response(
+            pdf_bytes,
+            mimetype='application/pdf',
+            headers={
+                'Content-Disposition': f'attachment; filename="{download_name}"',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    @flask_app.route('/api/meetings/<int:meeting_id>/export/docx', methods=['GET'])
+    def export_meeting_docx(meeting_id: int):
+        """Export a meeting summary and action items as an editable Word (.docx) document."""
+        meeting = db.session.get(Meeting, meeting_id)
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        summary_type = request.args.get('summary_type')
+        try:
+            docx_bytes, download_name = generate_meeting_docx(meeting, summary_type)
+        except ExportDataError as exc:
+            return jsonify({'error': str(exc)}), exc.status_code
+        except Exception:
+            flask_app.logger.exception('Failed to generate DOCX export for meeting_id=%s', meeting_id)
+            return jsonify({'error': 'Failed to generate DOCX export.'}), 500
+
+        return Response(
+            docx_bytes,
+            mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            headers={
+                'Content-Disposition': f'attachment; filename="{download_name}"',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    @flask_app.route('/api/meetings/<int:meeting_id>/export/csv', methods=['GET'])
+    def export_meeting_csv(meeting_id: int):
+        """Export action items belonging strictly to this meeting as UTF-8 BOM CSV."""
+        meeting = db.session.get(Meeting, meeting_id)
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        try:
+            csv_bytes, download_name = generate_action_items_csv(meeting)
+        except ExportDataError as exc:
+            return jsonify({'error': str(exc)}), exc.status_code
+        except Exception:
+            flask_app.logger.exception('Failed to generate CSV export for meeting_id=%s', meeting_id)
+            return jsonify({'error': 'Failed to generate CSV export.'}), 500
+
+        return Response(
+            csv_bytes,
+            mimetype='text/csv; charset=utf-8',
+            headers={
+                'Content-Disposition': f'attachment; filename="{download_name}"',
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    @flask_app.route('/api/meetings/<int:meeting_id>/follow-up-email', methods=['POST'])
+    def generate_meeting_followup_email(meeting_id: int):
+        """Generate a grounded, structured follow-up email draft using Groq LLM."""
+        meeting = db.session.get(Meeting, meeting_id)
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        data = request.get_json(silent=True)
+        if data is None:
+            data = {}
+        elif not isinstance(data, dict):
+            return jsonify({'error': 'Invalid JSON request body.'}), 400
+
+        requested_type = data.get('summary_type') or meeting.summary_type or 'executive'
+        try:
+            resolved = resolve_meeting_summary_data(meeting, requested_type)
+        except ExportDataError as exc:
+            return jsonify({'error': str(exc)}), exc.status_code
+
+        groq_api_key = _get_configured_groq_key()
+        if not groq_api_key:
+            return jsonify({
+                'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
+            }), 500
+
+        try:
+            payload, email_body = generate_followup_email(
+                api_key=groq_api_key,
+                meeting_title=meeting.filename,
+                summary_markdown=resolved['markdown'],
+                action_items=[item.to_dict() for item in meeting.action_items],
+                transcript_text=meeting.transcript,
+                segments=[seg.to_dict() for seg in meeting.segments],
+                summary_type=resolved['summary_type'],
+            )
+            return jsonify({
+                'message': 'Follow-up email generated successfully',
+                'meeting_id': meeting.id,
+                'summary_type': resolved['summary_type'],
+                'model': SUMMARIZATION_MODEL,
+                'email': payload.model_dump(),
+                'subject': payload.subject,
+                'email_body': email_body,
+            }), 200
+        except Exception as exc:
+            user_msg, status_code = _map_groq_error(exc, 'follow-up email generation', flask_app.logger)
+            return jsonify({'error': user_msg}), status_code
 
     @flask_app.route('/api/meetings/<int:meeting_id>', methods=['DELETE'])
     def delete_meeting(meeting_id: int):

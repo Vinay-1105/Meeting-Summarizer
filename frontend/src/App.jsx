@@ -5,6 +5,9 @@ import TranscriptViewer from './components/TranscriptViewer';
 import SummaryCard from './components/SummaryCard';
 import ActionItemsViewer from './components/ActionItemsViewer';
 import MeetingHistory from './components/MeetingHistory';
+import FollowUpEmailModal from './components/FollowUpEmailModal';
+import AnalyticsDashboard from './components/AnalyticsDashboard';
+import AllActionItemsPage from './components/AllActionItemsPage';
 import {
   Sparkles,
   Mic,
@@ -19,7 +22,7 @@ import {
   X
 } from 'lucide-react';
 import { API_ENDPOINTS } from './config';
-import { apiRequest } from './utils/api';
+import { apiDownload, apiRequest, triggerBlobDownload } from './utils/api';
 
 const LONG_REQUEST_TIMEOUT_MS = 120000;
 
@@ -31,11 +34,37 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState(null);
   const [step, setStep] = useState(1);
   const [activeTab, setActiveTab] = useState('summary'); // 'summary' | 'action_items' | 'transcript'
+  const [activeView, setActiveView] = useState('workspace'); // 'workspace' | 'analytics' | 'action_items'
   const [selectedSummaryType, setSelectedSummaryType] = useState('executive');
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [isMeetingLoading, setIsMeetingLoading] = useState(false);
   const [showSummarySuccess, setShowSummarySuccess] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState(null); // null | 'pdf' | 'docx' | 'csv'
+  const [exportError, setExportError] = useState(null);
+  const [emailDraftsByMeeting, setEmailDraftsByMeeting] = useState({});
+  const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
+  const [isGeneratingEmail, setIsGeneratingEmail] = useState(false);
+  const [emailError, setEmailError] = useState(null);
+  const [analyticsData, setAnalyticsData] = useState(null);
+  const [isAnalyticsLoading, setIsAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState(null);
+  const [globalItemsData, setGlobalItemsData] = useState({
+    items: [],
+    total_count: 0,
+    filtered_count: 0,
+    assignees: [],
+  });
+  const [globalFilters, setGlobalFilters] = useState({
+    status: 'all',
+    priority: 'all',
+    assignee: 'all',
+    deadline: 'all',
+    q: '',
+  });
+  const [isGlobalItemsLoading, setIsGlobalItemsLoading] = useState(false);
+  const [globalItemsError, setGlobalItemsError] = useState(null);
   const detailRequestIdRef = useRef(0);
+  const globalItemsRequestIdRef = useRef(0);
 
   // Fetch initial meeting records from backend SQLite
   const fetchMeetings = useCallback(async () => {
@@ -53,6 +82,55 @@ export default function App() {
   useEffect(() => {
     fetchMeetings();
   }, [fetchMeetings]);
+
+  const fetchAnalytics = useCallback(async () => {
+    setIsAnalyticsLoading(true);
+    setAnalyticsError(null);
+    try {
+      const data = await apiRequest(API_ENDPOINTS.analytics);
+      setAnalyticsData(data);
+    } catch (err) {
+      setAnalyticsError(err.message || 'Failed to load analytics.');
+    } finally {
+      setIsAnalyticsLoading(false);
+    }
+  }, []);
+
+  const fetchGlobalActionItems = useCallback(async (filtersToApply) => {
+    const reqId = ++globalItemsRequestIdRef.current;
+    setIsGlobalItemsLoading(true);
+    setGlobalItemsError(null);
+    try {
+      const data = await apiRequest(API_ENDPOINTS.globalActionItems(filtersToApply));
+      if (reqId !== globalItemsRequestIdRef.current) return;
+      setGlobalItemsData({
+        items: Array.isArray(data?.items) ? data.items : [],
+        total_count: data?.total_count ?? 0,
+        filtered_count: data?.filtered_count ?? 0,
+        assignees: Array.isArray(data?.assignees) ? data.assignees : [],
+      });
+    } catch (err) {
+      if (reqId === globalItemsRequestIdRef.current) {
+        setGlobalItemsError(err.message || 'Failed to load action items.');
+      }
+    } finally {
+      if (reqId === globalItemsRequestIdRef.current) {
+        setIsGlobalItemsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeView === 'analytics') {
+      fetchAnalytics();
+    }
+  }, [activeView, fetchAnalytics]);
+
+  useEffect(() => {
+    if (activeView === 'action_items') {
+      fetchGlobalActionItems(globalFilters);
+    }
+  }, [activeView, globalFilters, fetchGlobalActionItems]);
 
   // 2. Transcribe uploaded meeting (accepts explicit meeting object to avoid stale closures)
   const handleTranscribe = async (meetingId, meetingSnapshot = null) => {
@@ -191,6 +269,12 @@ export default function App() {
         prev.map((m) => (m.id === targetId ? { ...m, ...updatedFields } : m))
       );
 
+      if (activeView === 'analytics') {
+        fetchAnalytics();
+      } else if (activeView === 'action_items') {
+        fetchGlobalActionItems(globalFilters);
+      }
+
       setStep(3);
       setActiveTab('summary');
       setShowSummarySuccess(true);
@@ -218,6 +302,11 @@ export default function App() {
 
     try {
       await apiRequest(API_ENDPOINTS.meetingById(id), { method: 'DELETE' });
+      if (activeView === 'analytics') {
+        fetchAnalytics();
+      } else if (activeView === 'action_items') {
+        fetchGlobalActionItems(globalFilters);
+      }
     } catch (err) {
       setMeetings(previousMeetings);
       if (previousActive?.id === id) {
@@ -236,15 +325,32 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       const created = data?.action_item;
+      const newInsights = data?.task_insights;
       if (created) {
         const appendItem = (items) => (Array.isArray(items) ? [...items, created] : [created]);
         setMeetings((prev) =>
-          prev.map((m) => (m.id === meetingId ? { ...m, action_items: appendItem(m.action_items) } : m))
+          prev.map((m) =>
+            m.id === meetingId
+              ? {
+                  ...m,
+                  action_items: appendItem(m.action_items),
+                  ...(newInsights ? { task_insights: newInsights } : {}),
+                }
+              : m
+          )
         );
         setActiveMeeting((prev) =>
-          prev && prev.id === meetingId ? { ...prev, action_items: appendItem(prev.action_items) } : prev
+          prev && prev.id === meetingId
+            ? {
+                ...prev,
+                action_items: appendItem(prev.action_items),
+                ...(newInsights ? { task_insights: newInsights } : {}),
+              }
+            : prev
         );
       }
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
       return created;
     } catch (err) {
       setErrorMessage(err.message || 'Failed to add action item.');
@@ -258,6 +364,7 @@ export default function App() {
 
     const previousMeetings = meetings;
     const previousActive = activeMeeting;
+    const previousGlobalItems = globalItemsData;
 
     setMeetings((prev) =>
       prev.map((m) =>
@@ -283,6 +390,13 @@ export default function App() {
         : prev
     );
 
+    setGlobalItemsData((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.id === itemId && item.meeting_id === meetingId ? { ...item, ...updates } : item
+      ),
+    }));
+
     try {
       const data = await apiRequest(API_ENDPOINTS.actionItemById(meetingId, itemId), {
         method: 'PATCH',
@@ -291,6 +405,7 @@ export default function App() {
       });
 
       const savedItem = data?.action_item;
+      const newInsights = data?.task_insights;
       if (savedItem) {
         setMeetings((prev) =>
           prev.map((m) =>
@@ -300,6 +415,7 @@ export default function App() {
                   action_items: updateItemsList(m.action_items, (item) =>
                     item.id === itemId ? savedItem : item
                   ),
+                  ...(newInsights ? { task_insights: newInsights } : {}),
                 }
               : m
           )
@@ -311,16 +427,26 @@ export default function App() {
                 action_items: updateItemsList(prev.action_items, (item) =>
                   item.id === itemId ? savedItem : item
                 ),
+                ...(newInsights ? { task_insights: newInsights } : {}),
               }
             : prev
         );
+        setGlobalItemsData((prev) => ({
+          ...prev,
+          items: prev.items.map((item) =>
+            item.id === itemId && item.meeting_id === meetingId ? { ...item, ...savedItem } : item
+          ),
+        }));
       }
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
       return savedItem;
     } catch (err) {
       setMeetings(previousMeetings);
       setActiveMeeting((prev) =>
         prev && prev.id === meetingId && previousActive?.id === meetingId ? previousActive : prev
       );
+      setGlobalItemsData(previousGlobalItems);
       setErrorMessage(err.message || 'Failed to update action item.');
       throw err;
     }
@@ -341,7 +467,18 @@ export default function App() {
     );
 
     try {
-      await apiRequest(API_ENDPOINTS.actionItemById(meetingId, itemId), { method: 'DELETE' });
+      const data = await apiRequest(API_ENDPOINTS.actionItemById(meetingId, itemId), { method: 'DELETE' });
+      const newInsights = data?.task_insights;
+      if (newInsights) {
+        setMeetings((prev) =>
+          prev.map((m) => (m.id === meetingId ? { ...m, task_insights: newInsights } : m))
+        );
+        setActiveMeeting((prev) =>
+          prev && prev.id === meetingId ? { ...prev, task_insights: newInsights } : prev
+        );
+      }
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters);
     } catch (err) {
       setMeetings(previousMeetings);
       setActiveMeeting((prev) =>
@@ -352,13 +489,107 @@ export default function App() {
     }
   };
 
-  const handleSelectHistoryMeeting = async (meeting) => {
+  const handleExport = async (format, summaryTypeOverride = null) => {
+    if (!activeMeeting?.id || exportingFormat) return;
+    const meetingId = activeMeeting.id;
+    const targetType = summaryTypeOverride || selectedSummaryType || 'executive';
+    const baseName = (activeMeeting.filename || 'meeting').replace(/\.[^/.]+$/, '');
+
+    let url;
+    let fallbackFilename;
+    if (format === 'pdf') {
+      url = API_ENDPOINTS.exportPdf(meetingId, targetType);
+      fallbackFilename = `${baseName}_${targetType}_summary.pdf`;
+    } else if (format === 'docx') {
+      url = API_ENDPOINTS.exportDocx(meetingId, targetType);
+      fallbackFilename = `${baseName}_${targetType}_summary.docx`;
+    } else if (format === 'csv') {
+      url = API_ENDPOINTS.exportCsv(meetingId);
+      fallbackFilename = `${baseName}_action_items.csv`;
+    } else {
+      return;
+    }
+
+    setExportingFormat(format);
+    setExportError(null);
+    try {
+      const { blob, filename } = await apiDownload(url, fallbackFilename);
+      triggerBlobDownload(blob, filename);
+    } catch (err) {
+      setExportError(err.message || `Failed to export ${format.toUpperCase()}.`);
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const handleGenerateFollowUpEmail = async (summaryTypeOverride = null) => {
+    if (!activeMeeting?.id || isGeneratingEmail) return;
+    const targetId = activeMeeting.id;
+    const targetType = summaryTypeOverride || selectedSummaryType || 'executive';
+
+    setIsGeneratingEmail(true);
+    setEmailError(null);
+    try {
+      const data = await apiRequest(API_ENDPOINTS.followUpEmail(targetId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary_type: targetType }),
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      });
+
+      setEmailDraftsByMeeting((prev) => ({
+        ...prev,
+        [targetId]: {
+          subject: data.subject || data.email?.subject || '',
+          body: data.email_body || '',
+          summaryType: data.summary_type || targetType,
+        },
+      }));
+    } catch (err) {
+      setEmailError(err.message || 'Failed to generate follow-up email.');
+    } finally {
+      setIsGeneratingEmail(false);
+    }
+  };
+
+  const handleOpenFollowUpEmail = () => {
+    if (!activeMeeting?.id) return;
+    setEmailError(null);
+    setIsEmailModalOpen(true);
+    const existingDraft = emailDraftsByMeeting[activeMeeting.id];
+    if (!existingDraft) {
+      handleGenerateFollowUpEmail(selectedSummaryType);
+    }
+  };
+
+  const handleUpdateEmailDraft = (updatedDraft) => {
+    if (!activeMeeting?.id) return;
+    const targetId = activeMeeting.id;
+    setEmailDraftsByMeeting((prev) => ({
+      ...prev,
+      [targetId]: {
+        ...(prev[targetId] || {}),
+        subject: updatedDraft.subject,
+        body: updatedDraft.body,
+        summaryType: prev[targetId]?.summaryType || selectedSummaryType,
+      },
+    }));
+  };
+
+  const handleSelectHistoryMeeting = async (meeting, targetTab = null) => {
     const reqId = ++detailRequestIdRef.current;
+    setActiveView('workspace');
     setActiveMeeting(meeting);
     setSelectedSummaryType(meeting.summary_type || 'executive');
     setErrorMessage(null);
+    setExportError(null);
+    setEmailError(null);
+    setIsEmailModalOpen(false);
     setShowSummarySuccess(false);
-    if (meeting.summary) {
+    if (targetTab) {
+      setStep(meeting.summary ? 3 : 2);
+      setActiveTab(targetTab);
+    } else if (meeting.summary) {
       setStep(3);
       setActiveTab('summary');
     } else {
@@ -397,24 +628,74 @@ export default function App() {
     }
   };
 
+  const handleOpenMeetingById = (meetingId, targetTab = null) => {
+    const existing = meetings.find((m) => m.id === meetingId) || { id: meetingId, filename: `Meeting #${meetingId}` };
+    handleSelectHistoryMeeting(existing, targetTab);
+  };
+
   const handleReset = () => {
     detailRequestIdRef.current += 1;
     setIsMeetingLoading(false);
+    setActiveView('workspace');
     setActiveMeeting(null);
     setSelectedSummaryType('executive');
     setErrorMessage(null);
+    setExportError(null);
+    setEmailError(null);
+    setIsEmailModalOpen(false);
     setStep(1);
     setActiveTab('summary');
     setShowSummarySuccess(false);
   };
 
+  const pendingActionItemsCount = meetings.reduce(
+    (sum, m) => sum + (m.task_insights?.pending || 0),
+    0
+  );
+
   return (
     <div className="min-h-screen bg-obsidian-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
-      <Navbar onReset={handleReset} />
+      <Navbar
+        onReset={handleReset}
+        activeView={activeView}
+        onNavigateView={setActiveView}
+        pendingActionItemsCount={pendingActionItemsCount}
+      />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-        {/* Step Indicator */}
-        <div className="mb-6 sm:mb-8 max-w-3xl mx-auto px-2">
+        {activeView === 'analytics' && (
+          <AnalyticsDashboard
+            analytics={analyticsData}
+            isLoading={isAnalyticsLoading}
+            error={analyticsError}
+            onRefresh={fetchAnalytics}
+            onSelectMeetingById={(meetingId) => handleOpenMeetingById(meetingId)}
+            onGoToUpload={handleReset}
+          />
+        )}
+
+        {activeView === 'action_items' && (
+          <AllActionItemsPage
+            items={globalItemsData.items}
+            totalCount={globalItemsData.total_count}
+            assignees={globalItemsData.assignees}
+            filters={globalFilters}
+            isLoading={isGlobalItemsLoading}
+            error={globalItemsError}
+            onChangeFilters={setGlobalFilters}
+            onResetFilters={() =>
+              setGlobalFilters({ status: 'all', priority: 'all', assignee: 'all', deadline: 'all', q: '' })
+            }
+            onRefresh={() => fetchGlobalActionItems(globalFilters)}
+            onUpdateActionItem={handleUpdateActionItem}
+            onOpenMeeting={(meetingId) => handleOpenMeetingById(meetingId, 'action_items')}
+          />
+        )}
+
+        {activeView === 'workspace' && (
+          <>
+            {/* Step Indicator */}
+            <div className="mb-6 sm:mb-8 max-w-3xl mx-auto px-2">
           <div className="flex items-center justify-between relative">
             <div className="absolute top-1/2 left-0 right-0 h-0.5 bg-obsidian-800 -translate-y-1/2 z-0" />
 
@@ -576,6 +857,45 @@ export default function App() {
             {/* Results Tabbed Interface */}
             {activeMeeting?.transcript && !isTranscribing && (
               <div className="space-y-6">
+                {/* Meeting-Level Task Insights Bar */}
+                {activeMeeting?.task_insights && (activeMeeting.task_insights.total > 0 || activeMeeting.summary) && (
+                  <div
+                    aria-label="Meeting task insights"
+                    className="glass-panel rounded-2xl px-4 py-3 border border-obsidian-700/90 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                      <span className="font-semibold text-slate-200 truncate max-w-[200px]">
+                        {activeMeeting.filename}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
+                        Total: <strong className="text-white">{activeMeeting.task_insights.total}</strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300">
+                        Done: <strong>{activeMeeting.task_insights.completed}</strong>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300">
+                        Pending: <strong>{activeMeeting.task_insights.pending}</strong>
+                      </span>
+                      {activeMeeting.task_insights.overdue > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-300 font-semibold">
+                          Overdue: {activeMeeting.task_insights.overdue}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center space-x-2">
+                      <div className="w-20 h-1.5 rounded-full bg-obsidian-800 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-indigo-500 to-coral-400 rounded-full transition-all duration-300"
+                          style={{ width: `${activeMeeting.task_insights.completion_percentage}%` }}
+                        />
+                      </div>
+                      <span className="font-semibold text-indigo-300">
+                        {activeMeeting.task_insights.completion_percentage}%
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Responsive Navigation Tabs Bar */}
                 <div
                   role="tablist"
@@ -633,8 +953,17 @@ export default function App() {
                       summary={activeMeeting.summary}
                       summaryType={selectedSummaryType}
                       summaries={activeMeeting.summaries || {}}
-                      onSelectSummaryType={setSelectedSummaryType}
+                      onSelectSummaryType={(type) => {
+                        setExportError(null);
+                        setSelectedSummaryType(type);
+                      }}
                       onGenerateSummary={(type, replaceItems) => handleSummarize(type, replaceItems)}
+                      onExportPdf={(type) => handleExport('pdf', type)}
+                      onExportDocx={(type) => handleExport('docx', type)}
+                      onOpenFollowUpEmail={handleOpenFollowUpEmail}
+                      hasEmailDraft={Boolean(emailDraftsByMeeting[activeMeeting.id])}
+                      exportingFormat={exportingFormat}
+                      exportError={exportError}
                       isSummarizing={isSummarizing}
                       filename={activeMeeting.filename}
                     />
@@ -702,6 +1031,9 @@ export default function App() {
                     onUpdateActionItem={handleUpdateActionItem}
                     onCreateActionItem={handleCreateActionItem}
                     onDeleteActionItem={handleDeleteActionItem}
+                    onExportCsv={() => handleExport('csv')}
+                    isExportingCsv={exportingFormat === 'csv'}
+                    exportError={exportError}
                     isLoading={isMeetingLoading}
                     filename={activeMeeting?.filename}
                     onGoToTranscript={() => setActiveTab('transcript')}
@@ -737,7 +1069,23 @@ export default function App() {
             />
           </div>
         </div>
+          </>
+        )}
       </main>
+
+      <FollowUpEmailModal
+        isOpen={isEmailModalOpen && Boolean(activeMeeting)}
+        meetingTitle={activeMeeting?.filename}
+        summaryType={
+          emailDraftsByMeeting[activeMeeting?.id]?.summaryType || selectedSummaryType
+        }
+        draft={activeMeeting ? emailDraftsByMeeting[activeMeeting.id] : null}
+        isGenerating={isGeneratingEmail}
+        error={emailError}
+        onChangeDraft={handleUpdateEmailDraft}
+        onRegenerate={() => handleGenerateFollowUpEmail(selectedSummaryType)}
+        onClose={() => setIsEmailModalOpen(false)}
+      />
     </div>
   );
 }

@@ -109,3 +109,69 @@ export async function apiRequest(url, options = {}) {
 
   return data;
 }
+
+export function extractFilenameFromDisposition(headerValue, fallbackFilename) {
+  if (!headerValue || typeof headerValue !== 'string') {
+    return fallbackFilename;
+  }
+  const match = headerValue.match(/filename\*?=(?:UTF-8''|"?)([^";\r\n"]+)/i);
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1].trim());
+    } catch {
+      return match[1].trim();
+    }
+  }
+  return fallbackFilename;
+}
+
+export function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Download a binary/text file from an API endpoint while safely mapping JSON/HTML errors.
+ */
+export async function apiDownload(url, fallbackFilename, options = {}) {
+  const { timeoutMs = 60000, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      ...fetchOptions,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError('Export request timed out. Please try again.', { isTimeout: true });
+    }
+    throw new ApiError('Unable to reach the server. Please ensure the backend service is running.', {
+      isNetworkError: true,
+    });
+  } finally {
+    clearTimeout(timerId);
+  }
+
+  if (!response.ok) {
+    const { data } = await parseResponseBody(response);
+    const message = extractApiErrorMessage(response.status, data, 'Export failed');
+    throw new ApiError(message, {
+      status: response.status,
+      data,
+    });
+  }
+
+  const blob = await response.blob();
+  const disposition = response.headers?.get?.('Content-Disposition');
+  const filename = extractFilenameFromDisposition(disposition, fallbackFilename);
+  return { blob, filename };
+}

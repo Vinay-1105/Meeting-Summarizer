@@ -206,6 +206,20 @@ class ActionItem(db.Model):
     meeting = db.relationship('Meeting', back_populates='action_items')
 
     def to_dict(self):
+        created_iso = None
+        if self.created_at:
+            dt = self.created_at
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            created_iso = f"{dt.isoformat()}Z"
+
+        updated_iso = None
+        if self.updated_at:
+            dt = self.updated_at
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            updated_iso = f"{dt.isoformat()}Z"
+
         return {
             'id': self.id,
             'meeting_id': self.meeting_id,
@@ -215,4 +229,6 @@ class ActionItem(db.Model):
             'priority': (self.priority or 'medium').lower(),
             'deadline': self.deadline or 'TBD',
             'is_completed': bool(self.is_completed),
+            'created_at': created_iso,
+            'updated_at': updated_iso,
         }

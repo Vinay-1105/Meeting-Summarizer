@@ -170,6 +170,310 @@ test('SummaryCard renders valid Tailwind classes, style tabs, and empty style st
     })
   );
   assert.match(ungeneratedHtml, /Generate Technical Summary/);
+
+  const exportUiHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary,
+      summaryType: 'executive',
+      summaries: { executive: { content_markdown: summary } },
+      onSelectSummaryType: () => {},
+      onGenerateSummary: () => {},
+      onExportPdf: () => {},
+      onExportDocx: () => {},
+      onOpenFollowUpEmail: () => {},
+      exportingFormat: 'pdf',
+      exportError: 'PDF generation failed',
+      filename: 'sync.mp3',
+    })
+  );
+  assert.match(exportUiHtml, /Generate Follow-up Email/);
+  assert.match(exportUiHtml, /Exporting PDF\.\.\./);
+  assert.match(exportUiHtml, /PDF generation failed/);
+});
+
+test('ActionItemsViewer renders Export CSV button, loading indicator, and export errors', async () => {
+  const ActionItemsViewer = await loadComponent('src/components/ActionItemsViewer.jsx');
+  const persisted = [
+    { id: 101, description: 'Draft spec', assignee: 'Bob', priority: 'high', deadline: 'Friday', is_completed: false },
+  ];
+  const html = renderToStaticMarkup(
+    React.createElement(ActionItemsViewer, {
+      meetingId: 5,
+      summary: '## Executive Summary\nDone.',
+      actionItems: persisted,
+      filename: 'sync.mp3',
+      onExportCsv: () => {},
+      isExportingCsv: true,
+      exportError: 'No action items to export',
+    })
+  );
+  assert.match(html, /Exporting\.\.\./);
+  assert.match(html, /No action items to export/);
+});
+
+test('FollowUpEmailModal renders loading, error, and editable email draft controls', async () => {
+  const FollowUpEmailModal = await loadComponent('src/components/FollowUpEmailModal.jsx');
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(FollowUpEmailModal, {
+      isOpen: true,
+      meetingTitle: 'Weekly_Sync.m4a',
+      summaryType: 'executive',
+      draft: null,
+      isGenerating: true,
+      onClose: () => {},
+    })
+  );
+  assert.match(loadingHtml, /Drafting Follow-up Email/);
+
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(FollowUpEmailModal, {
+      isOpen: true,
+      meetingTitle: 'Weekly_Sync.m4a',
+      summaryType: 'executive',
+      draft: null,
+      isGenerating: false,
+      error: 'AI service timed out',
+      onRegenerate: () => {},
+      onClose: () => {},
+    })
+  );
+  assert.match(errorHtml, /AI service timed out/);
+  assert.match(errorHtml, /Retry/);
+
+  const draftHtml = renderToStaticMarkup(
+    React.createElement(FollowUpEmailModal, {
+      isOpen: true,
+      meetingTitle: 'Weekly_Sync.m4a',
+      summaryType: 'technical',
+      draft: {
+        subject: 'Follow-up: Architecture Sync',
+        body: 'Hi team,\n\nThanks for joining.',
+      },
+      isGenerating: false,
+      onChangeDraft: () => {},
+      onRegenerate: () => {},
+      onClose: () => {},
+    })
+  );
+  assert.match(draftHtml, /Follow-up: Architecture Sync/);
+  assert.match(draftHtml, /Thanks for joining\./);
+  assert.match(draftHtml, /Copy Email/);
+  assert.match(draftHtml, /Regenerate/);
+  assert.match(draftHtml, /Download TXT/);
+});
+
+test('API_ENDPOINTS generates expected Phase 1C export and email URLs', async () => {
+  const configPath = path.join(frontendRoot, 'src/config.js');
+  const result = await esbuild.build({
+    entryPoints: [configPath],
+    bundle: false,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    define: {
+      'import.meta.env': JSON.stringify({ VITE_API_URL: 'http://localhost:5000' }),
+    },
+  });
+  const mod = { exports: {} };
+  const fn = new Function('exports', 'module', result.outputFiles[0].text);
+  fn(mod.exports, mod);
+  const { API_ENDPOINTS } = mod.exports;
+
+  assert.equal(
+    API_ENDPOINTS.exportPdf(12, 'technical'),
+    'http://localhost:5000/api/meetings/12/export/pdf?summary_type=technical'
+  );
+  assert.equal(
+    API_ENDPOINTS.exportDocx(12, 'business'),
+    'http://localhost:5000/api/meetings/12/export/docx?summary_type=business'
+  );
+  assert.equal(
+    API_ENDPOINTS.exportCsv(12),
+    'http://localhost:5000/api/meetings/12/export/csv'
+  );
+  assert.equal(
+    API_ENDPOINTS.followUpEmail(12),
+    'http://localhost:5000/api/meetings/12/follow-up-email'
+  );
+  assert.equal(
+    API_ENDPOINTS.analytics,
+    'http://localhost:5000/api/analytics'
+  );
+  assert.equal(
+    API_ENDPOINTS.globalActionItems({ status: 'pending', priority: 'high', assignee: 'Mira', deadline: 'all', q: 'rate' }),
+    'http://localhost:5000/api/action-items?status=pending&priority=high&assignee=Mira&q=rate'
+  );
+});
+
+test('AnalyticsDashboard renders loading, error, empty, and populated analytics views', async () => {
+  const AnalyticsDashboard = await loadComponent('src/components/AnalyticsDashboard.jsx');
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(AnalyticsDashboard, { analytics: null, isLoading: true })
+  );
+  assert.match(loadingHtml, /Computing Meeting Analytics\.\.\./);
+
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(AnalyticsDashboard, {
+      analytics: null,
+      error: 'Database offline',
+      onRefresh: () => {},
+    })
+  );
+  assert.match(errorHtml, /Unable to Load Analytics/);
+  assert.match(errorHtml, /Database offline/);
+  assert.match(errorHtml, /Retry/);
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(AnalyticsDashboard, {
+      analytics: { summary: { total_meetings: 0, total_action_items: 0, completed_action_items: 0, pending_action_items: 0, overdue_action_items: 0, completion_percentage: 0 } },
+      onGoToUpload: () => {},
+    })
+  );
+  assert.match(emptyHtml, /No Meeting Analytics Yet/);
+  assert.match(emptyHtml, /Upload First Meeting/);
+
+  const populatedHtml = renderToStaticMarkup(
+    React.createElement(AnalyticsDashboard, {
+      analytics: {
+        summary: {
+          total_meetings: 4,
+          total_action_items: 8,
+          completed_action_items: 5,
+          pending_action_items: 3,
+          overdue_action_items: 1,
+          completion_percentage: 62.5,
+        },
+        status_distribution: [
+          { status: 'completed', label: 'Completed', count: 5 },
+          { status: 'pending', label: 'Pending (On Track)', count: 2 },
+          { status: 'overdue', label: 'Overdue', count: 1 },
+        ],
+        priority_distribution: [
+          { priority: 'high', label: 'High', count: 3 },
+          { priority: 'medium', label: 'Medium', count: 4 },
+          { priority: 'low', label: 'Low', count: 1 },
+        ],
+        meeting_activity: [{ date: '2026-11-26', count: 4, completed_meetings: 4 }],
+        per_meeting_insights: [
+          {
+            meeting_id: 1,
+            meeting_title: 'Weekly_Sync.m4a',
+            created_at: '2026-11-26T05:00:00Z',
+            total: 4,
+            completed: 2,
+            pending: 2,
+            overdue: 1,
+            completion_percentage: 50.0,
+          },
+        ],
+      },
+      onSelectMeetingById: () => {},
+    })
+  );
+  assert.match(populatedHtml, /Meeting Analytics Dashboard/);
+  assert.match(populatedHtml, /62\.5%/);
+  assert.match(populatedHtml, /Action Item Status Distribution/);
+  assert.match(populatedHtml, /Action Item Priority Distribution/);
+  assert.match(populatedHtml, /Meeting Activity Over Time/);
+  assert.match(populatedHtml, /Weekly_Sync\.m4a/);
+});
+
+test('AllActionItemsPage renders loading, error, empty, filters, and tasks across meetings', async () => {
+  const AllActionItemsPage = await loadComponent('src/components/AllActionItemsPage.jsx');
+
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(AllActionItemsPage, { items: [], isLoading: true })
+  );
+  assert.match(loadingHtml, /Loading action items\.\.\./);
+
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(AllActionItemsPage, { items: [], error: 'Failed to fetch tasks' })
+  );
+  assert.match(errorHtml, /Failed to fetch tasks/);
+
+  const emptyFilteredHtml = renderToStaticMarkup(
+    React.createElement(AllActionItemsPage, {
+      items: [],
+      totalCount: 5,
+      filters: { status: 'completed', priority: 'all', assignee: 'all', deadline: 'all', q: 'xyz' },
+      onResetFilters: () => {},
+    })
+  );
+  assert.match(emptyFilteredHtml, /No matching action items found/);
+  assert.match(emptyFilteredHtml, /Clear Filters/);
+
+  const populatedHtml = renderToStaticMarkup(
+    React.createElement(AllActionItemsPage, {
+      items: [
+        {
+          id: 11,
+          meeting_id: 2,
+          meeting_title: 'Product_Sync.m4a',
+          description: 'Ship analytics dashboard',
+          assignee: 'Mira',
+          priority: 'high',
+          deadline: '2020-01-10',
+          deadline_status: 'overdue',
+          is_overdue: true,
+          is_completed: false,
+        },
+      ],
+      totalCount: 1,
+      assignees: ['Mira', 'Karan'],
+      filters: { status: 'all', priority: 'all', assignee: 'all', deadline: 'all', q: '' },
+      onUpdateActionItem: () => {},
+      onOpenMeeting: () => {},
+    })
+  );
+  assert.match(populatedHtml, /All Action Items/);
+  assert.match(populatedHtml, /Ship analytics dashboard/);
+  assert.match(populatedHtml, /Product_Sync\.m4a/);
+  assert.match(populatedHtml, /Overdue/);
+  assert.match(populatedHtml, /filter-status/);
+  assert.match(populatedHtml, /filter-priority/);
+  assert.match(populatedHtml, /filter-assignee/);
+  assert.match(populatedHtml, /filter-deadline/);
+  assert.match(populatedHtml, /Edit/);
+});
+
+test('Navbar renders navigation tabs and MeetingHistory renders per-meeting task insights', async () => {
+  const Navbar = await loadComponent('src/components/Navbar.jsx');
+  const navHtml = renderToStaticMarkup(
+    React.createElement(Navbar, {
+      onReset: () => {},
+      activeView: 'analytics',
+      onNavigateView: () => {},
+      pendingActionItemsCount: 3,
+    })
+  );
+  assert.match(navHtml, /Workspace/);
+  assert.match(navHtml, /Analytics/);
+  assert.match(navHtml, /All Action Items/);
+  assert.match(navHtml, />3</);
+
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+  const historyHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        {
+          id: 1,
+          filename: 'Weekly.m4a',
+          status: 'completed',
+          transcript: 'Hi',
+          summary: 'Summary',
+          created_at: '2026-08-22T05:18:23Z',
+          task_insights: { total: 4, completed: 2, pending: 2, overdue: 1, completion_percentage: 50.0 },
+        },
+      ],
+      onSelectMeeting: () => {},
+      activeMeetingId: 1,
+      onDeleteMeeting: () => {},
+    })
+  );
+  assert.match(historyHtml, /2\/4 tasks \(50%\)/);
+  assert.match(historyHtml, /1 overdue/);
 });
 
 test('MeetingHistory renders failed status badge and mobile-accessible delete button', async () => {

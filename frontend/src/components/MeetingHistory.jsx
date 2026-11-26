@@ -112,34 +112,48 @@ export default function MeetingHistory({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between pt-1 w-full">
-                      <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-medium flex items-center space-x-1 ${
-                        meeting.summary
-                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                          : meeting.transcript
-                          ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
-                          : meeting.status === 'failed'
-                          ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                          : 'bg-obsidian-800 text-slate-400 border border-obsidian-700'
-                      }`}>
-                        {meeting.summary ? (
-                          <>
-                            <Sparkles className="w-2.5 h-2.5 text-amber-400" />
-                            <span>Summary Ready</span>
-                          </>
-                        ) : meeting.transcript ? (
-                          <>
-                            <AudioLines className="w-2.5 h-2.5 text-indigo-400" />
-                            <span>Transcribed</span>
-                          </>
-                        ) : meeting.status === 'failed' ? (
-                          <span>Failed</span>
-                        ) : (
-                          <span>Uploaded</span>
-                        )}
-                      </span>
+                    <div className="flex items-center justify-between pt-1 w-full gap-2">
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-medium flex items-center space-x-1 ${
+                          meeting.summary
+                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                            : meeting.transcript
+                            ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                            : meeting.status === 'failed'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                            : 'bg-obsidian-800 text-slate-400 border border-obsidian-700'
+                        }`}>
+                          {meeting.summary ? (
+                            <>
+                              <Sparkles className="w-2.5 h-2.5 text-amber-400" />
+                              <span>Summary Ready</span>
+                            </>
+                          ) : meeting.transcript ? (
+                            <>
+                              <AudioLines className="w-2.5 h-2.5 text-indigo-400" />
+                              <span>Transcribed</span>
+                            </>
+                          ) : meeting.status === 'failed' ? (
+                            <span>Failed</span>
+                          ) : (
+                            <span>Uploaded</span>
+                          )}
+                        </span>
 
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:translate-x-0.5 group-hover:text-indigo-300 transition-all" />
+                        {meeting.task_insights && meeting.task_insights.total > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-obsidian-850 border border-obsidian-700 text-slate-300 font-medium">
+                            {meeting.task_insights.completed}/{meeting.task_insights.total} tasks ({meeting.task_insights.completion_percentage}%)
+                          </span>
+                        )}
+
+                        {meeting.task_insights && meeting.task_insights.overdue > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-300 font-medium">
+                            {meeting.task_insights.overdue} overdue
+                          </span>
+                        )}
+                      </div>
+
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:translate-x-0.5 group-hover:text-indigo-300 transition-all flex-shrink-0" />
                     </div>
                   </button>
 

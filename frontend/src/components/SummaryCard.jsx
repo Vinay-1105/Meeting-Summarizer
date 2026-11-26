@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
   Sparkles,
@@ -12,7 +12,10 @@ import {
   Compass,
   BookmarkCheck,
   Loader2,
-  RefreshCw
+  RefreshCw,
+  Mail,
+  FileType,
+  AlertCircle
 } from 'lucide-react';
 
 export const SUMMARY_STYLES = [
@@ -50,11 +53,41 @@ export default function SummaryCard({
   summaries = {},
   onSelectSummaryType,
   onGenerateSummary,
+  onExportPdf,
+  onExportDocx,
+  onOpenFollowUpEmail,
+  hasEmailDraft = false,
+  exportingFormat = null,
+  exportError = null,
   isSummarizing = false,
   filename,
 }) {
   const [copied, setCopied] = useState(false);
   const [expandedSections, setExpandedSections] = useState({});
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return undefined;
+
+    const handleClickOutside = (e) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setExportMenuOpen(false);
+      }
+    };
+
+    window.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   const activeStyleMeta = SUMMARY_STYLES.find((s) => s.id === summaryType) || SUMMARY_STYLES[0];
   const savedForSelectedType = summaries?.[summaryType]?.content_markdown;
@@ -186,6 +219,18 @@ export default function SummaryCard({
 
         {/* Action buttons */}
         <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+          {onOpenFollowUpEmail && activeSummaryText && (
+            <button
+              type="button"
+              onClick={onOpenFollowUpEmail}
+              disabled={isSummarizing}
+              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600/25 to-coral-500/20 hover:from-indigo-600/35 hover:to-coral-500/30 border border-indigo-500/40 text-indigo-100 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-50"
+            >
+              <Mail className="w-3.5 h-3.5 text-coral-400" />
+              <span>{hasEmailDraft ? 'View Follow-up Email' : 'Generate Follow-up Email'}</span>
+            </button>
+          )}
+
           {onGenerateSummary && activeSummaryText && (
             <button
               type="button"
@@ -209,17 +254,86 @@ export default function SummaryCard({
             <span>{copied ? 'Copied' : 'Copy MD'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleDownload}
-            disabled={!activeSummaryText}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-40"
-          >
-            <Download className="w-3.5 h-3.5 text-slate-300" />
-            <span>Export</span>
-          </button>
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              onClick={() => setExportMenuOpen((prev) => !prev)}
+              disabled={!activeSummaryText || Boolean(exportingFormat)}
+              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-40"
+            >
+              {exportingFormat === 'pdf' || exportingFormat === 'docx' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-slate-300" />
+              )}
+              <span>{exportingFormat === 'pdf' ? 'Exporting PDF...' : exportingFormat === 'docx' ? 'Exporting DOCX...' : 'Export'}</span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+
+            {exportMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Summary export options"
+                className="absolute right-0 mt-2 w-48 rounded-2xl bg-obsidian-900 border border-obsidian-700 shadow-2xl p-1.5 z-30 space-y-1"
+              >
+                {onExportPdf && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onExportPdf(summaryType);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors disabled:opacity-50"
+                  >
+                    <FileType className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Download PDF</span>
+                  </button>
+                )}
+
+                {onExportDocx && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      onExportDocx(summaryType);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors disabled:opacity-50"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Download DOCX</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleDownload();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Download Markdown</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
+
+      {exportError && (
+        <div role="alert" className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+          <span>{exportError}</span>
+        </div>
+      )}
 
       {/* Summary Type Selector */}
       {onSelectSummaryType && (

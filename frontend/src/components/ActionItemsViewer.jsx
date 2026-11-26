@@ -17,7 +17,8 @@ import {
   Pencil,
   Trash2,
   Plus,
-  X
+  X,
+  FileSpreadsheet
 } from 'lucide-react';
 import { sanitizeMarkdownText } from '../utils/formatters';
 
@@ -63,6 +64,9 @@ export default function ActionItemsViewer({
   onUpdateActionItem,
   onCreateActionItem,
   onDeleteActionItem,
+  onExportCsv,
+  isExportingCsv = false,
+  exportError = null,
   isLoading = false,
 }) {
   const [copied, setCopied] = useState(false);
@@ -367,11 +371,28 @@ export default function ActionItemsViewer({
             onClick={handleDownload}
             disabled={totalCount === 0}
             className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 disabled:opacity-40"
-            title="Download task checklist"
+            title="Download Markdown task checklist"
           >
             <Download className="w-3.5 h-3.5 text-slate-300" />
-            <span>Export</span>
+            <span>Export MD</span>
           </button>
+
+          {onExportCsv && meetingId && (
+            <button
+              type="button"
+              onClick={onExportCsv}
+              disabled={totalCount === 0 || isExportingCsv}
+              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-emerald-300 text-xs font-medium transition-all active:scale-95 disabled:opacity-40"
+              title="Export action items as CSV"
+            >
+              {isExportingCsv ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+              <span>{isExportingCsv ? 'Exporting...' : 'Export CSV'}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -443,11 +464,11 @@ export default function ActionItemsViewer({
         </form>
       )}
 
-      {/* Inline persistence error */}
-      {actionError && (
+      {/* Inline persistence or export error */}
+      {(actionError || exportError) && (
         <div role="alert" className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center space-x-2">
           <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
-          <span>{actionError}</span>
+          <span>{actionError || exportError}</span>
         </div>
       )}
 

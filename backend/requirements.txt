@@ -4,4 +4,6 @@ groq
 python-dotenv
 flask-sqlalchemy
 pydantic
+reportlab
+python-docx
 gunicorn

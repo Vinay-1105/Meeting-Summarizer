@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { apiRequest, parseResponseBody, extractApiErrorMessage, ApiError } from '../src/utils/api.js';
+import {
+  apiRequest,
+  apiDownload,
+  extractFilenameFromDisposition,
+  parseResponseBody,
+  extractApiErrorMessage,
+  ApiError,
+} from '../src/utils/api.js';
 import { formatIST, sanitizeMarkdownText } from '../src/utils/formatters.js';
 
 test('parseResponseBody safely parses JSON, HTML error pages, and empty bodies', async () => {
@@ -101,4 +108,43 @@ test('formatIST normalizes naive UTC timestamps to IST', () => {
 test('sanitizeMarkdownText strips stray markers and balances asterisks', () => {
   assert.equal(sanitizeMarkdownText('**Ship fix** --'), '**Ship fix**');
   assert.equal(sanitizeMarkdownText('**Unclosed task'), 'Unclosed task');
+});
+
+test('extractFilenameFromDisposition extracts quoted filenames safely', () => {
+  assert.equal(
+    extractFilenameFromDisposition('attachment; filename="sync_executive_summary.pdf"', 'fallback.pdf'),
+    'sync_executive_summary.pdf'
+  );
+  assert.equal(extractFilenameFromDisposition(null, 'fallback.csv'), 'fallback.csv');
+});
+
+test('apiDownload handles binary downloads and surfaces JSON error messages cleanly', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(new Uint8Array([37, 80, 68, 70]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="report.pdf"',
+        },
+      });
+
+    const result = await apiDownload('http://localhost:5000/api/meetings/1/export/pdf', 'fallback.pdf');
+    assert.equal(result.filename, 'report.pdf');
+    assert.equal(result.blob.size, 4);
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'This meeting has no action items to export.' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    await assert.rejects(
+      () => apiDownload('http://localhost:5000/api/meetings/1/export/csv', 'tasks.csv'),
+      (err) => err instanceof ApiError && err.status === 400 && /no action items/i.test(err.message)
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
