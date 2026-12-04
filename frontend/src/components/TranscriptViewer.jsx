@@ -1,10 +1,27 @@
-import React, { useState, useRef } from 'react';
-import { Copy, Check, FileText, Download, Sparkles, Loader2, Search, Volume2, Play } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  Copy,
+  Check,
+  FileText,
+  Download,
+  Sparkles,
+  Loader2,
+  Search,
+  Volume2,
+  Play,
+  AlertCircle,
+  RefreshCw
+} from 'lucide-react';
+import { resolveAudioPlaybackUrl } from '../utils/api';
+
+export const MAX_AUDIO_RETRIES = 3;
 
 export default function TranscriptViewer({
   transcript,
   segments = [],
   audioUrl = null,
+  audioMissing = false,
+  initialAudioError = null,
   isLoading = false,
   filename,
   onSummarize,
@@ -14,7 +31,19 @@ export default function TranscriptViewer({
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('full');
   const [currentTime, setCurrentTime] = useState(null);
+  const [audioRetryCount, setAudioRetryCount] = useState(0);
+  const [audioError, setAudioError] = useState(initialAudioError);
+  const [isAudioRetrying, setIsAudioRetrying] = useState(false);
   const audioRef = useRef(null);
+
+  useEffect(() => {
+    setAudioRetryCount(0);
+    setAudioError(initialAudioError);
+    setIsAudioRetrying(false);
+  }, [audioUrl, initialAudioError]);
+
+  const effectiveAudioUrl = resolveAudioPlaybackUrl(audioUrl, audioRetryCount);
+  const canRetryAudio = Boolean(audioUrl) && audioRetryCount < MAX_AUDIO_RETRIES;
 
   const handleCopy = async () => {
     if (!transcript) return;
@@ -43,6 +72,30 @@ export default function TranscriptViewer({
     audioRef.current.currentTime = Number(startSeconds) || 0;
     setCurrentTime(Number(startSeconds) || 0);
     audioRef.current.play().catch(() => {});
+  };
+
+  const handleAudioError = () => {
+    setIsAudioRetrying(false);
+    setAudioError(
+      audioRetryCount >= MAX_AUDIO_RETRIES
+        ? 'Audio could not be loaded after multiple attempts. Please refresh the page and try again.'
+        : 'Audio playback failed or the playback link expired. Click Retry Audio to reload it.'
+    );
+  };
+
+  const handleAudioReady = () => {
+    setIsAudioRetrying(false);
+    setAudioError(null);
+  };
+
+  const handleRetryAudio = () => {
+    if (!canRetryAudio || isAudioRetrying) return;
+    setIsAudioRetrying(true);
+    setAudioError(null);
+    setAudioRetryCount((prev) => prev + 1);
+    setTimeout(() => {
+      audioRef.current?.load?.();
+    }, 0);
   };
 
   const wordCount = transcript ? transcript.trim().split(/\s+/).length : 0;
@@ -143,26 +196,61 @@ export default function TranscriptViewer({
       </div>
 
       {/* Persisted Audio Playback Player */}
-      {audioUrl && (
-        <div className="mt-4 p-3 rounded-2xl bg-obsidian-900/90 border border-obsidian-700 flex flex-col sm:flex-row items-center gap-3">
-          <div className="flex items-center space-x-2 text-xs text-slate-300 flex-shrink-0">
-            <Volume2 className="w-4 h-4 text-indigo-400" />
-            <span className="font-medium">Recording Playback</span>
-            {segments.length > 0 && (
-              <span className="text-[11px] text-slate-400 hidden md:inline">
-                (Click a timestamp to jump)
-              </span>
-            )}
+      {effectiveAudioUrl ? (
+        <div className="mt-4 space-y-2">
+          <div className="p-3 rounded-2xl bg-obsidian-900/90 border border-obsidian-700 flex flex-col sm:flex-row items-center gap-3">
+            <div className="flex items-center space-x-2 text-xs text-slate-300 flex-shrink-0">
+              <Volume2 className="w-4 h-4 text-indigo-400" />
+              <span className="font-medium">Recording Playback</span>
+              {segments.length > 0 && (
+                <span className="text-[11px] text-slate-400 hidden md:inline">
+                  (Click a timestamp to jump)
+                </span>
+              )}
+            </div>
+            <audio
+              ref={audioRef}
+              controls
+              preload="metadata"
+              src={effectiveAudioUrl}
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onLoadedData={handleAudioReady}
+              onCanPlay={handleAudioReady}
+              onError={handleAudioError}
+              className="w-full h-8 text-xs accent-indigo-500"
+            />
           </div>
-          <audio
-            ref={audioRef}
-            controls
-            preload="metadata"
-            src={audioUrl}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            className="w-full h-8 text-xs accent-indigo-500"
-          />
+
+          {audioError && (
+            <div
+              role="alert"
+              className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+                <span>{audioError}</span>
+              </div>
+              {canRetryAudio && (
+                <button
+                  type="button"
+                  onClick={handleRetryAudio}
+                  disabled={isAudioRetrying}
+                  className="px-3 py-1 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-medium inline-flex items-center space-x-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isAudioRetrying ? 'animate-spin' : ''}`} />
+                  <span>{isAudioRetrying ? 'Retrying...' : 'Retry Audio'}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
+      ) : (
+        audioMissing && (
+          <div className="mt-4 p-3 rounded-2xl bg-obsidian-900/70 border border-obsidian-700/80 text-xs text-slate-400 flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 flex-shrink-0 text-slate-500" />
+            <span>Audio recording is missing or unavailable for this meeting.</span>
+          </div>
+        )
       )}
 
       {/* Search Bar (if segments tab active) */}
@@ -200,7 +288,7 @@ export default function TranscriptViewer({
                       : 'bg-obsidian-900/70 border-obsidian-700/80 hover:border-obsidian-600'
                   }`}
                 >
-                  {audioUrl ? (
+                  {effectiveAudioUrl ? (
                     <button
                       type="button"
                       onClick={() => handleSeekToSegment(seg.start)}

@@ -2,13 +2,14 @@ import os
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from flask import current_app, has_app_context
 from sqlalchemy import case, func
 
 from models import ActionItem, Meeting, db
+from storage_service import is_audio_reference_available
 
 DEFAULT_APP_TIMEZONE = 'Asia/Kolkata'
 _IST_FALLBACK = timezone(timedelta(hours=5, minutes=30), name='Asia/Kolkata')
@@ -313,12 +314,8 @@ def compute_task_metrics(
 
 
 def _file_exists_safe(file_path: str | None) -> bool:
-    if not file_path:
-        return False
-    try:
-        return Path(file_path).is_file()
-    except OSError:
-        return False
+    backend_name = current_app.config.get('STORAGE_BACKEND') if has_app_context() else None
+    return is_audio_reference_available(file_path, backend_name=backend_name)
 
 
 def list_paginated_meetings(
@@ -611,14 +608,14 @@ def _apply_global_action_item_filters(
     if search_query:
         escaped = (
             search_query.strip()
-            .replace('\\', '\\\\')
-            .replace('%', '\\%')
-            .replace('_', '\\_')
+            .replace('/', '//')
+            .replace('%', '/%')
+            .replace('_', '/_')
         )
         pattern = f'%{escaped}%'
         stmt = stmt.where(
-            ActionItem.description.ilike(pattern, escape='\\')
-            | Meeting.filename.ilike(pattern, escape='\\')
+            ActionItem.description.ilike(pattern, escape='/')
+            | Meeting.filename.ilike(pattern, escape='/')
         )
 
     return stmt

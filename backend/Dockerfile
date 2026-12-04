@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 # Copy only runtime Python backend modules (no .env, venv, tests, backups, or DBs)
-COPY --chown=appuser:appgroup app.py models.py migrations.py ai_service.py analytics_service.py export_service.py ./
+COPY --chown=appuser:appgroup app.py models.py migrations.py ai_service.py analytics_service.py export_service.py storage_service.py ./
 
 USER appuser
 

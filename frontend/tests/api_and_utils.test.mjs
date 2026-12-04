@@ -7,7 +7,11 @@ import {
   extractFilenameFromDisposition,
   parseResponseBody,
   extractApiErrorMessage,
+  resolveAudioPlaybackUrl,
   ApiError,
+  DEFAULT_TIMEOUT_MS,
+  DOWNLOAD_TIMEOUT_MS,
+  LONG_REQUEST_TIMEOUT_MS,
 } from '../src/utils/api.js';
 import { formatIST, sanitizeMarkdownText } from '../src/utils/formatters.js';
 
@@ -219,6 +223,59 @@ test('apiRequest distinguishes caller abort from timeout and prevents stale resp
     const [err1] = await Promise.all([req1, req2]);
     assert.equal(err1.isAborted, true);
     assert.deepEqual(activeResult, { id: 2, filename: 'NewMeeting.mp3' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('API timeout defaults, download timeout override, and audio retry URL construction behave reliably', async () => {
+  assert.equal(DEFAULT_TIMEOUT_MS, 75000);
+  assert.equal(DOWNLOAD_TIMEOUT_MS, 90000);
+  assert.equal(LONG_REQUEST_TIMEOUT_MS, 150000);
+
+  // Audio playback URL keeps local/original URL on initial load and appends retry param cleanly on retry
+  assert.equal(
+    resolveAudioPlaybackUrl('http://localhost:5000/api/meetings/3/audio', 0),
+    'http://localhost:5000/api/meetings/3/audio'
+  );
+  assert.equal(
+    resolveAudioPlaybackUrl('https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/3/audio', 1),
+    'https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/3/audio?_retry=1'
+  );
+  assert.equal(
+    resolveAudioPlaybackUrl('https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/3/audio?foo=bar', 2),
+    'https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/3/audio?foo=bar&_retry=2'
+  );
+  assert.equal(resolveAudioPlaybackUrl(null, 1), null);
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // apiDownload respects explicit timeoutMs override
+    globalThis.fetch = async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        });
+      });
+
+    await assert.rejects(
+      () => apiDownload('http://localhost:5000/api/meetings/1/export/pdf', 'out.pdf', { timeoutMs: 20 }),
+      (err) => err instanceof ApiError && err.isTimeout === true && /timed out/i.test(err.message)
+    );
+
+    // Caller abort on apiDownload sets isAborted=true without false timeout
+    const dlController = new AbortController();
+    setTimeout(() => dlController.abort(), 10);
+    await assert.rejects(
+      () =>
+        apiDownload('http://localhost:5000/api/meetings/1/export/pdf', 'out.pdf', {
+          signal: dlController.signal,
+          timeoutMs: 5000,
+        }),
+      (err) => err instanceof ApiError && err.isAborted === true && err.isTimeout === false
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

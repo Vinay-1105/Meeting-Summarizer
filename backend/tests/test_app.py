@@ -22,6 +22,7 @@ import ai_service  # noqa: E402
 import analytics_service  # noqa: E402
 import app as backend_app  # noqa: E402
 import export_service  # noqa: E402
+import storage_service  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from migrations import run_schema_migrations  # noqa: E402
 from models import ActionItem, Meeting, MeetingSummary, TranscriptSegment, db  # noqa: E402
@@ -1573,6 +1574,296 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
 
         after_rollback = self.client.get(f'/api/meetings/{target_mid}').get_json()['action_items'][0]
         self.assertNotEqual(after_rollback['description'], 'Should Rollback')
+
+    def test_local_audio_storage_and_object_key_validation(self):
+        local = storage_service.LocalAudioStorage(self.upload_dir)
+        stored_path = local.upload_bytes('meetings/unit_test.mp3', b'ID3mock-bytes', content_type='audio/mpeg')
+        self.assertTrue(Path(stored_path).is_file())
+        self.assertTrue(local.exists(stored_path))
+        self.assertTrue(storage_service.is_audio_reference_available(stored_path, backend_name='local'))
+
+        fname, raw = local.read_bytes(stored_path)
+        self.assertEqual(fname, 'unit_test.mp3')
+        self.assertEqual(raw, b'ID3mock-bytes')
+        self.assertTrue(local.delete(stored_path))
+        self.assertFalse(local.exists(stored_path))
+        self.assertFalse(storage_service.is_audio_reference_available(stored_path, backend_name='local'))
+
+        # Safe object key validation rejects traversal, absolute paths, URLs, and control chars
+        self.assertEqual(storage_service.validate_object_key('meetings/abc_sync.m4a'), 'meetings/abc_sync.m4a')
+        for bad_key in [
+            '',
+            None,
+            '/abs/path.mp3',
+            '../secret.mp3',
+            'meetings/../../secret.mp3',
+            'https://example.com/a.mp3',
+            'C:\\uploads\\a.mp3',
+            'bad\x00key.mp3',
+        ]:
+            with self.assertRaises(ValueError):
+                storage_service.validate_object_key(bad_key)
+
+    def test_supabase_audio_storage_unit_operations_and_error_mapping(self):
+        fake_http = MagicMock()
+        supa = storage_service.SupabaseAudioStorage(
+            supabase_url='https://example.supabase.co',
+            service_role_key='mock-service-role-key-unused',
+            bucket='meeting-audio',
+            signed_url_ttl=3600,
+            http_client=fake_http,
+        )
+
+        # 1. Upload object
+        fake_http.request.return_value = httpx.Response(200, json={'Key': 'meeting-audio/meetings/a.mp3'})
+        key = supa.upload_bytes('meetings/a.mp3', b'ID3audio', content_type='audio/mpeg')
+        self.assertEqual(key, 'meetings/a.mp3')
+        req_args, req_kwargs = fake_http.request.call_args
+        self.assertEqual(req_args[0], 'POST')
+        self.assertEqual(req_args[1], 'https://example.supabase.co/storage/v1/object/meeting-audio/meetings/a.mp3')
+        self.assertEqual(req_kwargs['headers']['Content-Type'], 'audio/mpeg')
+        self.assertEqual(req_kwargs['timeout'], 30.0)
+
+        # 2. Signed URL generation + existence check
+        fake_http.request.side_effect = [
+            httpx.Response(200),
+            httpx.Response(200, json={'signedURL': '/object/sign/meeting-audio/meetings/a.mp3?token=mocktok'}),
+        ]
+        signed = supa.create_signed_url('meetings/a.mp3')
+        self.assertEqual(
+            signed,
+            'https://example.supabase.co/storage/v1/object/sign/meeting-audio/meetings/a.mp3?token=mocktok',
+        )
+
+        # 3. Missing object returns False for exists() and 404 StorageError on read/sign
+        fake_http.request.side_effect = None
+        fake_http.request.return_value = httpx.Response(404, json={'error': 'not_found'})
+        self.assertFalse(supa.exists('meetings/missing.mp3'))
+        with self.assertRaises(storage_service.StorageError) as ctx_404:
+            supa.read_bytes('meetings/missing.mp3')
+        self.assertEqual(ctx_404.exception.status_code, 404)
+
+        with self.assertRaises(storage_service.StorageError) as ctx_sign_404:
+            supa.create_signed_url('meetings/missing.mp3')
+        self.assertEqual(ctx_sign_404.exception.status_code, 404)
+
+        # 4. Deletion handles 200 cleanly
+        fake_http.request.return_value = httpx.Response(200, json=[{'name': 'meetings/a.mp3'}])
+        self.assertTrue(supa.delete('meetings/a.mp3'))
+
+        # 5. Upstream HTTP errors (502) and timeouts (504) never leak service_role secret
+        fake_http.request.return_value = httpx.Response(500, text='upstream failure')
+        with self.assertRaises(storage_service.StorageError) as ctx_502:
+            supa.upload_bytes('meetings/fail.mp3', b'ID3x', content_type='audio/mpeg')
+        self.assertEqual(ctx_502.exception.status_code, 502)
+        self.assertNotIn('mock-service-role-key-unused', str(ctx_502.exception))
+
+        fake_http.request.side_effect = httpx.ReadTimeout('timed out')
+        with self.assertRaises(storage_service.StorageError) as ctx_504:
+            supa.read_bytes('meetings/timeout.mp3')
+        self.assertEqual(ctx_504.exception.status_code, 504)
+        self.assertNotIn('mock-service-role-key-unused', str(ctx_504.exception))
+
+        # Storage-aware existence check in supabase mode
+        self.assertTrue(storage_service.is_audio_reference_available('meetings/a.mp3', backend_name='supabase'))
+        self.assertFalse(storage_service.is_audio_reference_available('../bad.mp3', backend_name='supabase'))
+
+    def test_supabase_storage_flask_routes_and_rollback_cleanup(self):
+        fake_http = MagicMock()
+        supa_app = backend_app.create_app({
+            'TESTING': True,
+            'UPLOAD_FOLDER': str(self.upload_dir),
+            'SQLALCHEMY_DATABASE_URI': f'sqlite:///{Path(self.temp_dir.name) / "supa_test.db"}',
+            'STORAGE_BACKEND': 'supabase',
+            'SUPABASE_URL': 'https://example.supabase.co',
+            'SUPABASE_SERVICE_ROLE_KEY': 'mock-service-role-secret',
+            'SUPABASE_STORAGE_BUCKET': 'meeting-audio',
+        })
+        supa_app.config['_AUDIO_STORAGE']._http_client = fake_http
+        client = supa_app.test_client()
+
+        try:
+            # 1. Health reports storage_backend=supabase and database_backend=sqlite
+            health = client.get('/api/health').get_json()
+            self.assertEqual(health['storage_backend'], 'supabase')
+            self.assertEqual(health['database_backend'], 'sqlite')
+
+            # 2. Upload stores object key in DB (never a signed URL or local path)
+            fake_http.request.return_value = httpx.Response(200, json={'Key': 'meeting-audio/meetings/sync.mp3'})
+            up_res = client.post(
+                '/api/upload',
+                data={'file': (io.BytesIO(b'ID3\x04\x00\x00supa-audio'), 'Remote_Sync.mp3')},
+                content_type='multipart/form-data',
+            )
+            self.assertEqual(up_res.status_code, 201)
+            up_data = up_res.get_json()
+            meeting_id = up_data['meeting_id']
+            self.assertTrue(up_data['meeting']['has_audio'])
+
+            with supa_app.app_context():
+                saved_meeting = db.session.get(Meeting, meeting_id)
+                self.assertTrue(saved_meeting.file_path.startswith('meetings/'))
+                self.assertNotIn('token=', saved_meeting.file_path)
+                stored_key = saved_meeting.file_path
+
+            # 3. History list reports has_audio=True in Supabase mode without N+1 Storage calls
+            fake_http.request.reset_mock()
+            list_res = client.get('/api/meetings').get_json()
+            self.assertTrue(list_res['items'][0]['has_audio'])
+            fake_http.request.assert_not_called()
+
+            # 4. Audio playback endpoint returns 302 redirect to short-lived signed URL
+            fake_http.request.side_effect = [
+                httpx.Response(200),
+                httpx.Response(200, json={'signedURL': f'/object/sign/meeting-audio/{stored_key}?token=sig123'}),
+            ]
+            audio_res = client.get(f'/api/meetings/{meeting_id}/audio')
+            self.assertEqual(audio_res.status_code, 302)
+            self.assertEqual(
+                audio_res.headers['Location'],
+                f'https://example.supabase.co/storage/v1/object/sign/meeting-audio/{stored_key}?token=sig123',
+            )
+            self.assertEqual(audio_res.headers.get('Cache-Control'), 'no-store')
+
+            # Missing object on playback returns JSON 404
+            fake_http.request.side_effect = None
+            fake_http.request.return_value = httpx.Response(404, json={'error': 'not_found'})
+            missing_audio = client.get(f'/api/meetings/{meeting_id}/audio')
+            self.assertEqual(missing_audio.status_code, 404)
+            self.assertIn('error', missing_audio.get_json())
+
+            # 5. Transcribe downloads bytes from Supabase Storage and sends to Groq Whisper
+            mock_groq = MagicMock()
+            mock_groq.audio.transcriptions.create.return_value = SimpleNamespace(
+                text='Transcribed from Supabase object.',
+                segments=[],
+                language='en',
+                duration=1.5,
+            )
+            fake_http.request.return_value = httpx.Response(200, content=b'ID3\x04\x00\x00supa-audio')
+            with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                    patch.object(backend_app, 'Groq', return_value=mock_groq):
+                tr_res = client.post('/api/transcribe', json={'meeting_id': meeting_id})
+            self.assertEqual(tr_res.status_code, 200)
+            self.assertEqual(tr_res.get_json()['transcript'], 'Transcribed from Supabase object.')
+
+            # 6. Upload rollback deletes remote object when DB commit fails
+            fake_http.request.side_effect = [
+                httpx.Response(200, json={'Key': 'meeting-audio/meetings/rollback.mp3'}),
+                httpx.Response(200, json=[]),
+            ]
+            with patch.object(db.session, 'commit', side_effect=backend_app.SQLAlchemyError('pg commit failed')):
+                fail_up = client.post(
+                    '/api/upload',
+                    data={'file': (io.BytesIO(b'ID3\x04\x00\x00fail-audio'), 'Fail_Sync.mp3')},
+                    content_type='multipart/form-data',
+                )
+            self.assertEqual(fail_up.status_code, 500)
+            self.assertEqual(fake_http.request.call_args_list[-1][0][0], 'DELETE')
+
+            # 7. Delete meeting removes remote object cleanly
+            fake_http.request.side_effect = None
+            fake_http.request.return_value = httpx.Response(200, json=[])
+            del_res = client.delete(f'/api/meetings/{meeting_id}')
+            self.assertEqual(del_res.status_code, 200)
+            self.assertEqual(fake_http.request.call_args[0][0], 'DELETE')
+        finally:
+            with supa_app.app_context():
+                db.session.remove()
+                db.engine.dispose()
+
+    def test_postgresql_url_normalization_and_conditional_engine_options(self):
+        # PostgreSQL URL normalization
+        self.assertEqual(
+            backend_app.normalize_database_url('postgres://user:pass@host:5432/postgres'),
+            'postgresql+psycopg://user:pass@host:5432/postgres',
+        )
+        self.assertEqual(
+            backend_app.normalize_database_url('postgresql://user:pass@host:5432/postgres'),
+            'postgresql+psycopg://user:pass@host:5432/postgres',
+        )
+        self.assertEqual(
+            backend_app.normalize_database_url('postgresql+psycopg://user:pass@host:5432/postgres'),
+            'postgresql+psycopg://user:pass@host:5432/postgres',
+        )
+
+        # SQLite URLs preserved verbatim
+        self.assertEqual(backend_app.normalize_database_url('sqlite:///meetings.db'), 'sqlite:///meetings.db')
+        self.assertEqual(
+            backend_app.normalize_database_url('sqlite:////app/data/db/meetings.db'),
+            'sqlite:////app/data/db/meetings.db',
+        )
+
+        # Conditional engine options: enabled for PostgreSQL, empty for SQLite
+        pg_opts = backend_app.build_sqlalchemy_engine_options('postgresql+psycopg://user:pass@pooler:5432/postgres')
+        self.assertTrue(pg_opts['pool_pre_ping'])
+        self.assertEqual(pg_opts['pool_recycle'], 300)
+        self.assertEqual(pg_opts['pool_size'], 5)
+        self.assertEqual(pg_opts['max_overflow'], 5)
+        self.assertEqual(pg_opts['connect_args']['sslmode'], 'require')
+
+        self.assertEqual(backend_app.build_sqlalchemy_engine_options('sqlite:///meetings.db'), {})
+
+    def test_supabase_exists_handles_head_400_with_metadata_fallback(self):
+        fake_http = MagicMock()
+        supa = storage_service.SupabaseAudioStorage(
+            supabase_url='https://example.supabase.co',
+            service_role_key='mock-service-role-key-unused',
+            bucket='meeting-audio',
+            http_client=fake_http,
+        )
+
+        # 1. Existing object succeeds directly on HEAD 200 without extra GET
+        fake_http.request.return_value = httpx.Response(200)
+        self.assertTrue(supa.exists('meetings/existing.m4a'))
+        self.assertEqual(fake_http.request.call_args[0][0], 'HEAD')
+
+        # 2. Missing object: HEAD returns empty 400 -> fallback GET metadata returns 400 NoSuchKey -> False
+        fake_http.request.reset_mock()
+        fake_http.request.side_effect = [
+            httpx.Response(400),
+            httpx.Response(
+                400,
+                json={
+                    'statusCode': '404',
+                    'error': 'not_found',
+                    'message': 'Object not found',
+                    'code': 'NoSuchKey',
+                },
+            ),
+        ]
+        self.assertFalse(supa.exists('archive/missing file.m4a'))
+        self.assertEqual(fake_http.request.call_count, 2)
+        first_call, second_call = fake_http.request.call_args_list
+        self.assertEqual(first_call[0], ('HEAD', 'https://example.supabase.co/storage/v1/object/meeting-audio/archive/missing%20file.m4a'))
+        self.assertEqual(
+            second_call[0],
+            ('GET', 'https://example.supabase.co/storage/v1/object/info/authenticated/meeting-audio/archive/missing%20file.m4a'),
+        )
+
+        # 3. Fallback metadata GET returning 200 -> True
+        fake_http.request.side_effect = [
+            httpx.Response(400),
+            httpx.Response(200, json={'name': 'meetings/existing.m4a'}),
+        ]
+        self.assertTrue(supa.exists('meetings/existing.m4a'))
+
+        # 4. Real auth/permission/unexpected error on metadata GET still raises StorageError(502)
+        fake_http.request.side_effect = [
+            httpx.Response(400),
+            httpx.Response(401, json={'error': 'Unauthorized', 'message': 'Invalid JWT'}),
+        ]
+        with self.assertRaises(storage_service.StorageError) as ctx_401:
+            supa.exists('meetings/existing.m4a')
+        self.assertEqual(ctx_401.exception.status_code, 502)
+
+        fake_http.request.side_effect = [
+            httpx.Response(400),
+            httpx.Response(400, json={'statusCode': '400', 'error': 'InvalidJWT'}),
+        ]
+        with self.assertRaises(storage_service.StorageError) as ctx_bad_400:
+            supa.exists('meetings/existing.m4a')
+        self.assertEqual(ctx_bad_400.exception.status_code, 502)
 
 
 if __name__ == '__main__':

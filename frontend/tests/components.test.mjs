@@ -129,6 +129,30 @@ test('TranscriptViewer renders timestamps tab, audio player, and seek buttons', 
     })
   );
   assert.match(htmlLoading, /Loading timestamps\.\.\./);
+
+  const htmlMissingAudio = renderToStaticMarkup(
+    React.createElement(TranscriptViewer, {
+      transcript: 'Hello world',
+      segments: [],
+      audioUrl: null,
+      audioMissing: true,
+      filename: 'sync.mp3',
+    })
+  );
+  assert.match(htmlMissingAudio, /Audio recording is missing or unavailable/);
+  assert.doesNotMatch(htmlMissingAudio, /Retry Audio/);
+
+  const htmlAudioError = renderToStaticMarkup(
+    React.createElement(TranscriptViewer, {
+      transcript: 'Hello world',
+      segments: [],
+      audioUrl: 'https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/1/audio',
+      initialAudioError: 'Audio playback failed or the playback link expired. Click Retry Audio to reload it.',
+      filename: 'sync.mp3',
+    })
+  );
+  assert.match(htmlAudioError, /Audio playback failed or the playback link expired/);
+  assert.match(htmlAudioError, /Retry Audio/);
 });
 
 test('SummaryCard renders valid Tailwind classes, style tabs, and empty style state', async () => {
@@ -330,6 +354,26 @@ test('API_ENDPOINTS generates expected Phase 1C export and email URLs', async ()
   assert.equal(relMod.exports.API_BASE_URL, '');
   assert.equal(relMod.exports.API_ENDPOINTS.meetings, '/api/meetings');
   assert.equal(relMod.exports.API_ENDPOINTS.analytics, '/api/analytics');
+
+  // Decoupled Render deployment URL supports HTTPS backend origin without trailing slash
+  const renderResult = await esbuild.build({
+    entryPoints: [configPath],
+    bundle: false,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    define: {
+      'import.meta.env': JSON.stringify({ VITE_API_URL: 'https://YOUR-RENDER-SERVICE.onrender.com/' }),
+    },
+  });
+  const renderMod = { exports: {} };
+  const renderFn = new Function('exports', 'module', renderResult.outputFiles[0].text);
+  renderFn(renderMod.exports, renderMod);
+  assert.equal(renderMod.exports.API_BASE_URL, 'https://YOUR-RENDER-SERVICE.onrender.com');
+  assert.equal(
+    renderMod.exports.API_ENDPOINTS.meetingAudio(4),
+    'https://YOUR-RENDER-SERVICE.onrender.com/api/meetings/4/audio'
+  );
 });
 
 test('AnalyticsDashboard renders loading, error, empty, and populated analytics views', async () => {

@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request, send_file
+from flask import Flask, Response, jsonify, redirect, request, send_file
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -61,6 +61,13 @@ from export_service import (
 )
 from migrations import run_schema_migrations
 from models import ActionItem, Meeting, MeetingSummary, TranscriptSegment, db
+from storage_service import (
+    DEFAULT_SIGNED_URL_TTL,
+    DEFAULT_STORAGE_BUCKET,
+    StorageError,
+    build_audio_storage,
+    resolve_local_upload_path,
+)
 
 # Load environment variables from .env file
 load_dotenv()
@@ -116,6 +123,42 @@ def _ensure_sqlite_parent_dir(db_uri: str) -> None:
     # Only auto-create directories when an explicit nested or absolute directory was specified
     if sqlite_path.is_absolute() or len(sqlite_path.parts) > 1:
         sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def normalize_database_url(raw_url: str | None) -> str:
+    """
+    Normalize PostgreSQL URIs to use the psycopg v3 SQLAlchemy dialect while
+    leaving sqlite:/// URIs untouched.
+    """
+    cleaned = (raw_url or '').strip()
+    if not cleaned:
+        raise RuntimeError('DATABASE_URL configuration cannot be empty.')
+    if cleaned.startswith('postgres://'):
+        return f"postgresql+psycopg://{cleaned[len('postgres://'):]}"
+    if cleaned.startswith('postgresql://'):
+        return f"postgresql+psycopg://{cleaned[len('postgresql://'):]}"
+    return cleaned
+
+
+def build_sqlalchemy_engine_options(db_uri: str) -> dict:
+    """
+    Build conservative PostgreSQL connection pool and SSL engine options for
+    Render + Supabase deployments. Returns {} for SQLite URIs.
+    """
+    if not (db_uri or '').startswith('postgresql'):
+        return {}
+    ssl_mode = (os.getenv('DB_SSLMODE') or 'require').strip() or 'require'
+    return {
+        'pool_pre_ping': True,
+        'pool_recycle': 300,
+        'pool_size': 5,
+        'max_overflow': 5,
+        'pool_timeout': 15,
+        'connect_args': {
+            'sslmode': ssl_mode,
+            'connect_timeout': 10,
+        },
+    }
 
 
 def _is_debug_mode() -> bool:
@@ -225,20 +268,8 @@ def build_storage_filename(display_filename: str, ext: str) -> str:
 
 
 def resolve_upload_path(stored_path: str | None, upload_folder: Path) -> Path:
-    """
-    Resolve a stored file path and verify it is strictly contained within upload_folder.
-    Raises ValueError if the path is empty, invalid, or escapes upload_folder.
-    """
-    if not stored_path or not isinstance(stored_path, str):
-        raise ValueError('Missing file path')
-
-    upload_root = upload_folder.resolve()
-    candidate = Path(stored_path).resolve()
-
-    if candidate == upload_root or not candidate.is_relative_to(upload_root):
-        raise ValueError('File path escapes upload directory')
-
-    return candidate
+    """Resolve and strictly contain a local upload path inside upload_folder."""
+    return resolve_local_upload_path(stored_path, upload_folder)
 
 
 def _parse_positive_int(value) -> int | None:
@@ -464,16 +495,29 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     upload_folder = Path(os.getenv('UPLOAD_FOLDER', str(BASE_DIR / 'uploads')))
     max_upload_bytes = _parse_positive_int_env('MAX_UPLOAD_BYTES', MAX_UPLOAD_BYTES)
-    db_uri = os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR / 'meetings.db'}")
-    if not db_uri or not db_uri.strip():
-        raise RuntimeError('DATABASE_URL configuration cannot be empty.')
+    raw_db_uri = (
+        test_config.get('SQLALCHEMY_DATABASE_URI')
+        if test_config and 'SQLALCHEMY_DATABASE_URI' in test_config
+        else os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR / 'meetings.db'}")
+    )
+    db_uri = normalize_database_url(raw_db_uri)
+    engine_options = build_sqlalchemy_engine_options(db_uri)
 
     flask_app.config['DEBUG'] = False
     flask_app.config['UPLOAD_FOLDER'] = str(upload_folder)
     flask_app.config['MAX_CONTENT_LENGTH'] = max_upload_bytes
     flask_app.config['SQLALCHEMY_DATABASE_URI'] = db_uri
     flask_app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    if engine_options:
+        flask_app.config['SQLALCHEMY_ENGINE_OPTIONS'] = engine_options
     flask_app.config['LOG_LEVEL'] = os.getenv('LOG_LEVEL', 'INFO')
+
+    # Storage defaults (local by default; supabase for production Render deployments)
+    flask_app.config['STORAGE_BACKEND'] = os.getenv('STORAGE_BACKEND', 'local')
+    flask_app.config['SUPABASE_URL'] = os.getenv('SUPABASE_URL', '')
+    flask_app.config['SUPABASE_SERVICE_ROLE_KEY'] = os.getenv('SUPABASE_SERVICE_ROLE_KEY', '')
+    flask_app.config['SUPABASE_STORAGE_BUCKET'] = os.getenv('SUPABASE_STORAGE_BUCKET', DEFAULT_STORAGE_BUCKET)
+    flask_app.config['SUPABASE_SIGNED_URL_TTL'] = os.getenv('SUPABASE_SIGNED_URL_TTL', str(DEFAULT_SIGNED_URL_TTL))
 
     # Rate limit defaults (overridable via env or test_config)
     flask_app.config['RATELIMIT_STORAGE_URI'] = os.getenv('RATELIMIT_STORAGE_URI', 'memory://')
@@ -484,7 +528,10 @@ def create_app(test_config: dict | None = None) -> Flask:
     flask_app.config['RATE_LIMIT_FOLLOWUP_EMAIL'] = os.getenv('RATE_LIMIT_FOLLOWUP_EMAIL', '15 per minute')
 
     if test_config:
-        flask_app.config.update(test_config)
+        test_overrides = dict(test_config)
+        if 'SQLALCHEMY_DATABASE_URI' in test_overrides:
+            test_overrides['SQLALCHEMY_DATABASE_URI'] = db_uri
+        flask_app.config.update(test_overrides)
 
     if 'RATELIMIT_ENABLED' not in (test_config or {}):
         if flask_app.config.get('TESTING'):
@@ -509,7 +556,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         flask_app.logger.warning('GROQ_API_KEY is not configured; transcription and AI summary endpoints will return HTTP 500 until set.')
 
     _ensure_sqlite_parent_dir(flask_app.config['SQLALCHEMY_DATABASE_URI'])
-    Path(flask_app.config['UPLOAD_FOLDER']).mkdir(parents=True, exist_ok=True)
+    audio_storage = build_audio_storage(flask_app.config)
+    flask_app.config['_AUDIO_STORAGE'] = audio_storage
 
     cors_origins = flask_app.config.get('CORS_ORIGINS') or _parse_cors_origins()
     CORS(
@@ -538,10 +586,12 @@ def create_app(test_config: dict | None = None) -> Flask:
     _register_routes(flask_app, app_limiter)
 
     flask_app.logger.info(
-        'Backend initialized (debug=%s, rate_limit=%s, tz=%s)',
+        'Backend initialized (debug=%s, rate_limit=%s, tz=%s, db=%s, storage=%s)',
         bool(flask_app.config.get('DEBUG')),
         bool(flask_app.config.get('RATELIMIT_ENABLED')),
         flask_app.config.get('APP_TIMEZONE') or os.getenv('APP_TIMEZONE', 'Asia/Kolkata'),
+        'postgresql' if db_uri.startswith('postgresql') else 'sqlite',
+        audio_storage.mode,
     )
     return flask_app
 
@@ -611,10 +661,14 @@ def _register_error_handlers(flask_app: Flask) -> None:
 def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
     """Register REST API endpoints on the Flask application."""
 
+    def _get_audio_storage():
+        return flask_app.config['_AUDIO_STORAGE']
+
     @flask_app.route('/api/health', methods=['GET'])
     def health_check():
         """Health check endpoint reporting non-sensitive runtime status."""
         max_bytes = int(flask_app.config.get('MAX_CONTENT_LENGTH') or MAX_UPLOAD_BYTES)
+        db_uri_val = str(flask_app.config.get('SQLALCHEMY_DATABASE_URI') or '')
         return jsonify({
             'status': 'healthy',
             'service': 'Meeting Summarizer Backend',
@@ -622,6 +676,8 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
             'whisper_model': WHISPER_MODEL,
             'groq_model': SUMMARIZATION_MODEL,
             'groq_configured': bool(_get_configured_groq_key()),
+            'database_backend': 'postgresql' if db_uri_val.startswith('postgresql') else 'sqlite',
+            'storage_backend': _get_audio_storage().mode,
             'timezone': os.getenv('APP_TIMEZONE', 'Asia/Kolkata'),
             'max_upload_mb': max_bytes // (1024 * 1024),
         }), 200
@@ -685,23 +741,25 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                 'error': f'File content does not match a valid .{ext} audio signature.'
             }), 415
 
+        try:
+            audio_bytes = file.stream.read()
+        except OSError:
+            return jsonify({'error': 'Unable to read uploaded file stream.'}), 400
+
         display_filename = sanitize_display_filename(file.filename, ext)
         storage_filename = build_storage_filename(display_filename, ext)
-        upload_root = Path(flask_app.config['UPLOAD_FOLDER']).resolve()
-        saved_path = (upload_root / storage_filename).resolve()
-
-        if not saved_path.is_relative_to(upload_root):
-            return jsonify({'error': 'Invalid upload destination.'}), 400
+        object_key = f'meetings/{storage_filename}'
+        upload_mimetype = AUDIO_MIMETYPES.get(f'.{ext}', 'application/octet-stream')
+        audio_storage = _get_audio_storage()
 
         try:
-            file.save(str(saved_path))
-        except OSError:
-            flask_app.logger.error('Failed to write uploaded audio file to storage')
-            return jsonify({'error': 'Failed to save uploaded audio file.'}), 500
+            stored_ref = audio_storage.upload_bytes(object_key, audio_bytes, content_type=upload_mimetype)
+        except StorageError as exc:
+            return jsonify({'error': str(exc)}), exc.status_code
 
         meeting = Meeting(
             filename=display_filename,
-            file_path=str(saved_path),
+            file_path=stored_ref,
             status='uploaded',
         )
 
@@ -710,11 +768,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
-            if saved_path.exists():
-                try:
-                    saved_path.unlink()
-                except OSError:
-                    flask_app.logger.warning('Failed to clean up orphaned upload after DB rollback')
+            audio_storage.delete(stored_ref)
             flask_app.logger.error('Database error while creating meeting record')
             return jsonify({'error': 'Failed to save meeting record.'}), 500
 
@@ -746,15 +800,13 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
-        upload_root = Path(flask_app.config['UPLOAD_FOLDER'])
+        audio_storage = _get_audio_storage()
         try:
-            resolved_path = resolve_upload_path(meeting.file_path, upload_root)
-        except ValueError:
-            flask_app.logger.warning('Rejected unsafe file path on /api/transcribe meeting_id=%s', meeting_id)
-            return jsonify({'error': 'Invalid audio file path for this meeting.'}), 400
-
-        if not resolved_path.is_file():
-            return jsonify({'error': 'Audio file for this meeting was not found on server.'}), 404
+            audio_filename, audio_bytes = audio_storage.read_bytes(meeting.file_path)
+        except StorageError as exc:
+            if exc.status_code == 400:
+                flask_app.logger.warning('Rejected unsafe file path on /api/transcribe meeting_id=%s', meeting_id)
+            return jsonify({'error': str(exc)}), exc.status_code
 
         groq_api_key = _get_configured_groq_key()
         if not groq_api_key:
@@ -765,13 +817,14 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                 'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
             }), 500
 
-        file_size = resolved_path.stat().st_size
+        max_upload_bytes = int(flask_app.config.get('MAX_CONTENT_LENGTH') or MAX_UPLOAD_BYTES)
+        file_size = len(audio_bytes)
         if file_size <= 0:
             meeting.status = 'failed'
             _commit_or_rollback()
             return jsonify({'error': 'Audio file is empty and cannot be transcribed.'}), 400
 
-        if file_size > MAX_UPLOAD_BYTES:
+        if file_size > max_upload_bytes:
             meeting.status = 'failed'
             _commit_or_rollback()
             return jsonify({
@@ -796,11 +849,8 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                 max_retries=1,
             )
 
-            with open(resolved_path, 'rb') as audio_file:
-                audio_bytes = audio_file.read()
-
             transcription = client.audio.transcriptions.create(
-                file=(resolved_path.name, audio_bytes),
+                file=(audio_filename, audio_bytes),
                 model=WHISPER_MODEL,
                 response_format='verbose_json',
             )
@@ -1180,18 +1230,28 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
-        upload_root = Path(flask_app.config['UPLOAD_FOLDER'])
-        try:
-            resolved_path = resolve_upload_path(meeting.file_path, upload_root)
-        except ValueError:
-            flask_app.logger.warning('Rejected unsafe audio stream path for meeting_id=%s', meeting_id)
-            return jsonify({'error': 'Invalid audio file path for this meeting.'}), 400
-
-        if not resolved_path.is_file():
-            return jsonify({'error': 'Audio file for this meeting was not found on server.'}), 404
-
-        file_size = resolved_path.stat().st_size
+        audio_storage = _get_audio_storage()
         range_header = request.headers.get('Range')
+        try:
+            stream_target = audio_storage.get_audio_stream_target(meeting.file_path)
+        except StorageError as exc:
+            if exc.status_code == 400:
+                flask_app.logger.warning('Rejected unsafe audio stream path for meeting_id=%s', meeting_id)
+            return jsonify({'error': str(exc)}), exc.status_code
+
+        if stream_target['mode'] == 'redirect':
+            if range_header is not None and not VALID_RANGE_HEADER_RE.match(range_header.strip()):
+                return Response(
+                    json.dumps({'error': 'Requested byte range is invalid or unsatisfiable.'}),
+                    status=416,
+                    mimetype='application/json',
+                )
+            resp = redirect(stream_target['signed_url'], code=302)
+            resp.headers['Cache-Control'] = 'no-store'
+            return resp
+
+        resolved_path = stream_target['path']
+        file_size = stream_target['size']
         if range_header is not None and not _validate_range_header(range_header, file_size):
             flask_app.logger.warning('Invalid Range header on audio stream meeting_id=%s', meeting_id)
             return Response(
@@ -1534,15 +1594,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         if not meeting:
             return jsonify({'error': 'Meeting not found.'}), 404
 
-        upload_root = Path(flask_app.config['UPLOAD_FOLDER'])
-        file_to_delete = None
-        if meeting.file_path:
-            try:
-                candidate = resolve_upload_path(meeting.file_path, upload_root)
-                if candidate.is_file():
-                    file_to_delete = candidate
-            except ValueError:
-                flask_app.logger.warning('Skipping file removal for out-of-bounds path on meeting_id=%s', meeting_id)
+        stored_ref = meeting.file_path
 
         try:
             db.session.delete(meeting)
@@ -1552,11 +1604,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
             flask_app.logger.error('Database error deleting meeting_id=%s', meeting_id)
             return jsonify({'error': 'Failed to delete meeting record.'}), 500
 
-        if file_to_delete is not None:
-            try:
-                file_to_delete.unlink()
-            except OSError:
-                flask_app.logger.warning('Failed to remove audio file for deleted meeting_id=%s', meeting_id)
+        _get_audio_storage().delete(stored_ref)
 
         flask_app.logger.info('Deleted meeting_id=%s', meeting_id)
         return jsonify({'message': f'Meeting {meeting_id} deleted successfully'}), 200

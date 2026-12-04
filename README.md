@@ -136,8 +136,8 @@ In Docker Compose, the **Nginx** frontend container serves the built React app o
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VITE_API_URL` | `http://localhost:5000` *(Compose build arg sets empty `""`)* | Empty `""` produces same-origin `/api/*` calls routed through Nginx. Never put API keys in `VITE_*`. |
-| `VITE_API_TIMEOUT_MS` | `30000` | Default HTTP request timeout in milliseconds. |
+| `VITE_API_URL` | `http://localhost:5000` *(Compose build arg sets empty `""`)* | Empty `""` uses same-origin `/api/*` via Nginx; set `https://YOUR-RENDER-SERVICE.onrender.com` on Netlify. Never put secrets in `VITE_*`. |
+| `VITE_API_TIMEOUT_MS` | `75000` | Default HTTP request timeout in milliseconds (tolerates Render Free cold starts). |
 | `FRONTEND_PORT` | `3000` | Host port mapped to the frontend Nginx container (`:8080`). |
 
 ---
@@ -242,12 +242,12 @@ Triggers automatically on every `push` to `main` and every `pull_request` target
 
 ---
 
-## 13. Production Deployment Considerations
+## 13. Production Deployment Considerations (Netlify + Render + Supabase)
 
-- Put a TLS-terminating reverse proxy (HTTPS via Caddy, Nginx, Cloudflare, or a cloud load balancer) in front of port `3000` before exposing publicly.
-- Set `CORS_ORIGINS` strictly to your deployed HTTPS domain (e.g., `https://meetings.yourdomain.com`).
-- Schedule regular off-host backups of `meeting_summarizer_db_data` and `meeting_summarizer_uploads_data`.
-- Monitor container logs and disk growth in `/app/data/uploads`.
+- **Netlify Frontend:** Configured via [`netlify.toml`](netlify.toml) (`base = "frontend"`, `command = "npm ci && npm run build"`, `publish = "dist"`) and [`frontend/public/_redirects`](frontend/public/_redirects) for SPA routing. Set `VITE_API_URL=https://YOUR-RENDER-SERVICE.onrender.com` and `VITE_API_TIMEOUT_MS=75000` in Netlify environment settings (never add backend or Supabase keys to Netlify).
+- **Render + Supabase Backend:** Configure `DATABASE_URL` (Supabase IPv4 Session Pooler URI), `STORAGE_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET=meeting-audio`, `GROQ_API_KEY`, and `CORS_ORIGINS=https://YOUR-NETLIFY-SITE.netlify.app` strictly in Render environment variables.
+- **Cold Starts & Signed Audio Recovery:** Initial requests show a waking-up notice if the backend takes >5s to respond on Render Free; `/api/meetings/<id>/audio` issues a `302` redirect to a fresh signed URL and `TranscriptViewer` includes a **Retry Audio** control if a playback link expires.
+- Put a TLS-terminating reverse proxy in front of self-hosted Docker port `3000`, schedule off-host backups, and monitor `/app/data/uploads` if using local storage.
 
 ---
 

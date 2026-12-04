@@ -1,8 +1,12 @@
-const DEFAULT_TIMEOUT_MS =
-  (typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    Number(import.meta.env.VITE_API_TIMEOUT_MS)) ||
-  30000;
+const parsedEnvTimeout =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? Number(import.meta.env.VITE_API_TIMEOUT_MS)
+    : NaN;
+
+export const DEFAULT_TIMEOUT_MS =
+  Number.isFinite(parsedEnvTimeout) && parsedEnvTimeout > 0 ? parsedEnvTimeout : 75000;
+export const DOWNLOAD_TIMEOUT_MS = 90000;
+export const LONG_REQUEST_TIMEOUT_MS = 150000;
 
 export class ApiError extends Error {
   constructor(
@@ -17,6 +21,21 @@ export class ApiError extends Error {
     this.isTimeout = isTimeout;
     this.isAborted = isAborted;
   }
+}
+
+/**
+ * Append a retry cache-busting token when requesting a fresh audio redirect/signed URL.
+ */
+export function resolveAudioPlaybackUrl(baseAudioUrl, retryAttempt = 0) {
+  if (!baseAudioUrl || typeof baseAudioUrl !== 'string') {
+    return null;
+  }
+  const attempt = Number(retryAttempt) || 0;
+  if (attempt <= 0) {
+    return baseAudioUrl;
+  }
+  const separator = baseAudioUrl.includes('?') ? '&' : '?';
+  return `${baseAudioUrl}${separator}_retry=${attempt}`;
 }
 
 /**
@@ -97,6 +116,9 @@ function attachAbortSignals(externalSignal, controller) {
  */
 export async function apiRequest(url, options = {}) {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+  const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
 
@@ -104,7 +126,7 @@ export async function apiRequest(url, options = {}) {
   const timerId = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, effectiveTimeout);
 
   let response;
   try {
@@ -115,7 +137,7 @@ export async function apiRequest(url, options = {}) {
   } catch (err) {
     if (err?.name === 'AbortError') {
       if (timedOut) {
-        throw new ApiError('Request timed out. Please check your connection and try again.', {
+        throw new ApiError('Request timed out. The server may still be waking up—please check your connection and try again.', {
           isTimeout: true,
         });
       }
@@ -174,7 +196,10 @@ export function triggerBlobDownload(blob, filename) {
  * Download a binary/text file from an API endpoint while safely mapping JSON/HTML errors.
  */
 export async function apiDownload(url, fallbackFilename, options = {}) {
-  const { timeoutMs = 60000, signal: externalSignal, ...fetchOptions } = options;
+  const { timeoutMs = DOWNLOAD_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+  const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : DOWNLOAD_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
 
@@ -182,7 +207,7 @@ export async function apiDownload(url, fallbackFilename, options = {}) {
   const timerId = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, effectiveTimeout);
 
   let response;
   try {

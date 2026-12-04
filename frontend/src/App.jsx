@@ -22,9 +22,9 @@ import {
   X
 } from 'lucide-react';
 import { API_ENDPOINTS } from './config';
-import { apiDownload, apiRequest, triggerBlobDownload } from './utils/api';
+import { apiDownload, apiRequest, LONG_REQUEST_TIMEOUT_MS, triggerBlobDownload } from './utils/api';
 
-const LONG_REQUEST_TIMEOUT_MS = 120000;
+const COLD_START_NOTICE_DELAY_MS = 5000;
 
 export default function App() {
   const [activeMeeting, setActiveMeeting] = useState(null);
@@ -83,6 +83,7 @@ export default function App() {
   const [globalPage, setGlobalPage] = useState(1);
   const [isGlobalItemsLoading, setIsGlobalItemsLoading] = useState(false);
   const [globalItemsError, setGlobalItemsError] = useState(null);
+  const [showColdStartNotice, setShowColdStartNotice] = useState(false);
 
   const isMountedRef = useRef(true);
   const detailRequestIdRef = useRef(0);
@@ -231,6 +232,23 @@ export default function App() {
       }
     }
   }, []);
+
+  useEffect(() => {
+    const isInitialSlowLoad =
+      isHistoryLoading || isAnalyticsLoading || isGlobalItemsLoading || isMeetingLoading;
+    if (!isInitialSlowLoad) {
+      setShowColdStartNotice(false);
+      return undefined;
+    }
+
+    const timerId = setTimeout(() => {
+      if (isMountedRef.current) {
+        setShowColdStartNotice(true);
+      }
+    }, COLD_START_NOTICE_DELAY_MS);
+
+    return () => clearTimeout(timerId);
+  }, [isHistoryLoading, isAnalyticsLoading, isGlobalItemsLoading, isMeetingLoading]);
 
   useEffect(() => {
     if (activeView === 'analytics') {
@@ -828,6 +846,16 @@ export default function App() {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        {showColdStartNotice && (
+          <div
+            role="status"
+            className="mb-5 p-3.5 rounded-2xl bg-indigo-950/50 border border-indigo-500/35 text-indigo-200 text-xs flex items-center space-x-2.5 animate-fade-in"
+          >
+            <Loader2 className="w-4 h-4 text-indigo-300 animate-spin flex-shrink-0" />
+            <span>The backend may be waking up. This can take up to a minute on the free hosting plan.</span>
+          </div>
+        )}
+
         {activeView === 'analytics' && (
           <AnalyticsDashboard
             analytics={analyticsData}
@@ -1224,6 +1252,7 @@ export default function App() {
                     transcript={activeMeeting.transcript}
                     segments={activeMeeting.segments || []}
                     audioUrl={activeMeeting.has_audio ? API_ENDPOINTS.meetingAudio(activeMeeting.id) : null}
+                    audioMissing={activeMeeting.has_audio === false && !isMeetingLoading}
                     isLoading={isMeetingLoading}
                     filename={activeMeeting.filename}
                     onSummarize={() => handleSummarize(selectedSummaryType)}

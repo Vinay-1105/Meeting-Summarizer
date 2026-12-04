@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { UploadCloud, Music, FileAudio, AlertCircle, Loader2, ArrowRight } from 'lucide-react';
 import { API_ENDPOINTS } from '../config';
-import { apiRequest } from '../utils/api';
+import { apiRequest, LONG_REQUEST_TIMEOUT_MS } from '../utils/api';
 
 const ALLOWED_EXTENSIONS = ['mp3', 'wav', 'm4a'];
 export const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25MB aligned with backend & Groq Whisper limit
@@ -15,6 +15,7 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
   const inputRef = useRef(null);
 
   const isMountedRef = useRef(true);
+  const uploadInFlightRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -90,8 +91,9 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
   };
 
   const handleUpload = async () => {
-    if (!selectedFile || isUploading || isProcessing) return;
+    if (!selectedFile || isUploading || isProcessing || uploadInFlightRef.current) return;
 
+    uploadInFlightRef.current = true;
     setIsUploading(true);
     setError(null);
 
@@ -102,7 +104,7 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
       const data = await apiRequest(API_ENDPOINTS.upload, {
         method: 'POST',
         body: formData,
-        timeoutMs: 120000,
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       });
 
       if (!isMountedRef.current) return;
@@ -111,6 +113,7 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
       if (!isMountedRef.current || err?.isAborted) return;
       setError(err.message || 'Upload failed. Please ensure the backend server is reachable.');
     } finally {
+      uploadInFlightRef.current = false;
       if (isMountedRef.current) {
         setIsUploading(false);
       }

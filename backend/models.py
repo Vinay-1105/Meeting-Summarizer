@@ -1,9 +1,11 @@
 import json
 from datetime import datetime, timezone
-from pathlib import Path
+from flask import current_app, has_app_context
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+
+from storage_service import is_audio_reference_available
 
 # Initialize SQLAlchemy instance
 db = SQLAlchemy()
@@ -39,7 +41,7 @@ class Meeting(db.Model):
     summary_type = db.Column(db.String(32), nullable=True, default='executive')
     language = db.Column(db.String(32), nullable=True)
     duration = db.Column(db.Float, nullable=True)
-    created_at = db.Column(db.DateTime, default=utc_now)
+    created_at = db.Column(db.DateTime(timezone=True), default=utc_now)
     status = db.Column(db.String(50), default='uploaded')  # uploaded, transcribing, transcribed, summarizing, completed, failed
 
     segments = db.relationship(
@@ -65,12 +67,8 @@ class Meeting(db.Model):
     )
 
     def _has_audio_file(self) -> bool:
-        if not self.file_path:
-            return False
-        try:
-            return Path(self.file_path).is_file()
-        except OSError:
-            return False
+        backend_name = current_app.config.get('STORAGE_BACKEND') if has_app_context() else None
+        return is_audio_reference_available(self.file_path, backend_name=backend_name)
 
     def to_dict(self, include_details: bool = False):
         """Serialize Meeting record to dictionary format for JSON responses."""
@@ -152,8 +150,8 @@ class MeetingSummary(db.Model):
     content_markdown = db.Column(db.Text, nullable=False)
     structured_json = db.Column(db.Text, nullable=True)
     model_name = db.Column(db.String(120), nullable=True)
-    created_at = db.Column(db.DateTime, default=utc_now)
-    updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+    created_at = db.Column(db.DateTime(timezone=True), default=utc_now)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     meeting = db.relationship('Meeting', back_populates='summaries')
 
@@ -200,8 +198,8 @@ class ActionItem(db.Model):
     priority = db.Column(db.String(20), nullable=False, default='medium', server_default='medium')
     deadline = db.Column(db.String(120), nullable=False, default='TBD', server_default='TBD')
     is_completed = db.Column(db.Boolean, nullable=False, default=False)
-    created_at = db.Column(db.DateTime, default=utc_now)
-    updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+    created_at = db.Column(db.DateTime(timezone=True), default=utc_now)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     meeting = db.relationship('Meeting', back_populates='action_items')
 
