@@ -482,13 +482,17 @@ def build_analytics_payload(
         for row in per_meeting_agg_rows
     }
 
-    # SQL aggregation: priority distribution
+        # SQL aggregation: priority distribution
+    normalized_priority = func.lower(
+        func.coalesce(ActionItem.priority, 'medium')
+    )
     priority_rows = db.session.execute(
         db.select(
-            func.lower(func.coalesce(ActionItem.priority, 'medium')).label('norm_priority'),
+            normalized_priority.label('norm_priority'),
             func.count(ActionItem.id).label('cnt'),
-        ).group_by(func.lower(func.coalesce(ActionItem.priority, 'medium')))
+        ).group_by(normalized_priority)
     ).all()
+
     priority_counts = {'high': 0, 'medium': 0, 'low': 0}
     for row in priority_rows:
         p = (row.norm_priority or 'medium').strip().lower()

@@ -887,81 +887,136 @@ def execute_migration(
     pg_engine=None,
     http_client=None,
 ) -> dict[str, Any]:
-    """
-    Execute migration ONLY when execute=True AND all safety preconditions pass:
-    1. Verified source backup database exists and matches source SQLite.
-    2. Source SQLite integrity, FKs, missing audio, and duplicate key checks pass.
-    3. Uploads all referenced and archived audio bytes with exact size verification.
-    4. Runs transactional PostgreSQL schema creation, idempotent upserts, sequence resets, and verification.
-    """
+    """Execute only after backup, source, and fresh target checks pass."""
     if not execute:
-        raise MigrationError('Refusing execution: explicit execute=True (--execute) is required.')
+        raise MigrationError(
+            'Refusing execution: explicit execute=True (--execute) is required.'
+        )
 
     if not plan.backup_verified:
-        raise MigrationError(f'Refusing execution: source backup verification failed ({plan.backup_message}).')
+        raise MigrationError(
+            f'Refusing execution: source backup verification failed ({plan.backup_message}).'
+        )
 
     if plan.has_blocking_source_issues:
         raise MigrationError(
             f'Refusing execution due to source validation errors: {"; ".join(plan.schema_warnings)}'
         )
 
-    supa_url = (supabase_url or os.getenv('SUPABASE_URL', '')).strip()
-    supa_key = (supabase_service_role_key or os.getenv('SUPABASE_SERVICE_ROLE_KEY', '')).strip()
-    storage = SupabaseAudioStorage(
-        supabase_url=supa_url,
-        service_role_key=supa_key,
-        bucket=bucket or DEFAULT_STORAGE_BUCKET,
-        http_client=http_client,
-    )
-
-    uploaded_objects: list[dict[str, Any]] = []
-    for entry in plan.audio_entries:
-        local_bytes = entry.local_path.read_bytes()
-        if entry.object_key in plan.storage_existing_keys or storage.exists(entry.object_key):
-            verified_size = _verify_uploaded_object_size(storage, entry.object_key, entry.size_bytes)
-            uploaded_objects.append({
-                'object_key': entry.object_key,
-                'size_bytes': verified_size,
-                'action': 'skipped_existing_verified',
-            })
-        else:
-            storage.upload_bytes(entry.object_key, local_bytes, content_type=entry.mime_type)
-            verified_size = _verify_uploaded_object_size(storage, entry.object_key, entry.size_bytes)
-            uploaded_objects.append({
-                'object_key': entry.object_key,
-                'size_bytes': verified_size,
-                'action': 'uploaded_and_verified',
-            })
-
-    file_path_by_meeting_id = {
-        int(item['meeting_id']): item['target_file_path']
-        for item in plan.meeting_file_path_updates
-    }
-
     owns_engine = pg_engine is None
     if owns_engine:
-        pg_url = normalize_postgresql_url(database_url or os.getenv('DATABASE_URL'))
+        pg_url = normalize_postgresql_url(
+            database_url or os.getenv('DATABASE_URL')
+        )
         engine = create_engine(pg_url, **build_pg_engine_options())
     else:
         engine = pg_engine
 
     try:
+        # Real SQLAlchemy engines must pass a fresh read-only target inspection
+        # before Storage or PostgreSQL writes. The fake engine used by unit
+        # tests has no connect() method and is intentionally excluded.
+        if hasattr(engine, 'connect'):
+            fresh = inspect_target_postgres_readonly(
+                database_url or os.getenv('DATABASE_URL', ''),
+                plan.source_data,
+                engine=engine,
+            )
+
+            if not fresh.get('configured') or not fresh.get('connected'):
+                raise MigrationError(
+                    'Refusing execution: fresh PostgreSQL target inspection failed: '
+                    + str(fresh.get('status', 'unknown inspection error'))
+                )
+
+            expected_tables = set(plan.target_existing_tables)
+            actual_tables = set(fresh.get('existing_tables', []))
+            if actual_tables != expected_tables:
+                raise MigrationError(
+                    'Refusing execution: PostgreSQL target tables changed since dry-run. '
+                    f'Expected {sorted(expected_tables)}, found {sorted(actual_tables)}.'
+                )
+
+            for table in ALL_MIGRATED_TABLES:
+                expected_count = plan.target_counts.get(table)
+                actual_count = fresh.get('counts', {}).get(table)
+                if actual_count != expected_count:
+                    raise MigrationError(
+                        f'Refusing execution: target row count changed for {table}. '
+                        f'Expected {expected_count}, found {actual_count}.'
+                    )
+
+                expected_ids = set(plan.target_existing_ids.get(table, set()))
+                actual_ids = set(fresh.get('existing_ids', {}).get(table, set()))
+                if actual_ids != expected_ids:
+                    raise MigrationError(
+                        f'Refusing execution: target primary keys changed for {table}.'
+                    )
+
+        # No Storage client is created and no audio is uploaded until the
+        # fresh target inspection above has passed.
+        supa_url = (supabase_url or os.getenv('SUPABASE_URL', '')).strip()
+        supa_key = (
+            supabase_service_role_key
+            or os.getenv('SUPABASE_SERVICE_ROLE_KEY', '')
+        ).strip()
+        storage = SupabaseAudioStorage(
+            supabase_url=supa_url,
+            service_role_key=supa_key,
+            bucket=bucket or DEFAULT_STORAGE_BUCKET,
+            http_client=http_client,
+        )
+
+        uploaded_objects: list[dict[str, Any]] = []
+        for entry in plan.audio_entries:
+            local_bytes = entry.local_path.read_bytes()
+            if (
+                entry.object_key in plan.storage_existing_keys
+                or storage.exists(entry.object_key)
+            ):
+                verified_size = _verify_uploaded_object_size(
+                    storage, entry.object_key, entry.size_bytes
+                )
+                uploaded_objects.append({
+                    'object_key': entry.object_key,
+                    'size_bytes': verified_size,
+                    'action': 'skipped_existing_verified',
+                })
+            else:
+                storage.upload_bytes(
+                    entry.object_key,
+                    local_bytes,
+                    content_type=entry.mime_type,
+                )
+                verified_size = _verify_uploaded_object_size(
+                    storage, entry.object_key, entry.size_bytes
+                )
+                uploaded_objects.append({
+                    'object_key': entry.object_key,
+                    'size_bytes': verified_size,
+                    'action': 'uploaded_and_verified',
+                })
+
+        file_path_by_meeting_id = {
+            int(item['meeting_id']): item['target_file_path']
+            for item in plan.meeting_file_path_updates
+        }
+
         with engine.begin() as conn:
             _ensure_postgres_schema(conn)
             upsert_rows_to_postgres(conn, plan, file_path_by_meeting_id)
             reset_postgres_sequences(conn, plan.sequence_resets)
             verified_counts = verify_postgres_migration(conn, plan)
+
+        return {
+            'executed': True,
+            'uploaded_objects': uploaded_objects,
+            'verified_counts': verified_counts,
+            'sequences_reset': [op['table'] for op in plan.sequence_resets],
+        }
     finally:
         if owns_engine:
             engine.dispose()
-
-    return {
-        'executed': True,
-        'uploaded_objects': uploaded_objects,
-        'verified_counts': verified_counts,
-        'sequences_reset': [op['table'] for op in plan.sequence_resets],
-    }
-
 
 def format_dry_run_report(plan: MigrationPlan, bucket: str) -> str:
     """Format a deterministic, secret-free human-readable dry-run audit report."""
