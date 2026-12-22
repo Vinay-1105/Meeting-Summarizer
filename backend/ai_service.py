@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 import json
 import logging
 import random
@@ -650,3 +651,804 @@ Output ONLY valid JSON with all 8 keys present.
     payload = apply_spelling_consistency_to_email(payload, transcript_text)
     body = render_followup_email_body(payload)
     return payload, body
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: Meeting Q&A and Structured Meeting Intelligence
+# ---------------------------------------------------------------------------
+
+MAX_INTELLIGENCE_TRANSCRIPT_CHARS = 120_000
+MAX_QA_QUESTION_CHARS = 500
+MAX_QA_HISTORY_TURNS = 4
+MAX_QA_HISTORY_ANSWER_CHARS = 1500
+MAX_QA_HISTORY_TOTAL_CHARS = 4000
+ALLOWED_QA_CONFIDENCE = {'high', 'medium', 'low', 'none'}
+ALLOWED_BLOCKER_SEVERITIES = {'low', 'medium', 'high'}
+ALLOWED_INSIGHT_CATEGORIES = {
+    'follow_up',
+    'risk_mitigation',
+    'process',
+    'communication',
+    'technical',
+}
+_GENERIC_SUMMARY_EMPTY_LINES = {
+    'no summary points generated.',
+    'no explicit decisions were recorded.',
+    'no explicit action items were identified.',
+    'no additional discussion highlights recorded.',
+    'no explicit follow-up steps were scheduled.',
+}
+
+
+def _build_bounded_transcript_input(
+    transcript_text: str,
+    segments: list[dict] | None = None,
+    max_chars: int = MAX_INTELLIGENCE_TRANSCRIPT_CHARS,
+) -> tuple[str, bool]:
+    """Build timestamped transcript text capped within max_chars (70% head / 30% tail)."""
+    full_input = build_transcript_input(transcript_text, segments)
+    if len(full_input) <= max_chars:
+        return full_input, False
+
+    marker = '\n... [middle of transcript omitted for length] ...\n'
+    budget = max(200, max_chars - len(marker))
+    head_budget = int(budget * 0.70)
+    tail_budget = budget - head_budget
+
+    head = full_input[:head_budget]
+    last_nl = head.rfind('\n')
+    if last_nl > head_budget // 2:
+        head = head[:last_nl]
+
+    tail = full_input[-tail_budget:] if tail_budget > 0 else ''
+    if tail:
+        first_nl = tail.find('\n')
+        if first_nl != -1 and first_nl < len(tail) // 2:
+            tail = tail[first_nl + 1:]
+
+    return f'{head.rstrip()}{marker}{tail.lstrip()}', True
+
+
+def _parse_timestamp_to_seconds(raw_timestamp: str | None) -> float | None:
+    """Parse MM:SS or H:MM:SS (optional brackets) into seconds, or None."""
+    if not raw_timestamp or not isinstance(raw_timestamp, str):
+        return None
+    match = re.search(r'(?:\[)?(?:(\d{1,2}):)?(\d{1,3}):(\d{2})(?:\])?', raw_timestamp.strip())
+    if not match:
+        return None
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2))
+    secs = int(match.group(3))
+    if secs >= 60:
+        return None
+    return float(hours * 3600 + minutes * 60 + secs)
+
+
+def _verify_timestamp_against_segments(
+    raw_timestamp: str | None,
+    raw_seconds: float | int | None,
+    transcript_text: str,
+    segments: list[dict] | None = None,
+    duration: float | None = None,
+) -> tuple[str | None, float | None]:
+    """
+    Validate a model-returned timestamp strictly against persisted segments (or literal
+    [MM:SS] markers in transcript_text when segments are absent). Drops fabricated times.
+    """
+    candidate_sec: float | None = None
+    if isinstance(raw_seconds, (int, float)) and not isinstance(raw_seconds, bool):
+        if raw_seconds >= 0:
+            candidate_sec = float(raw_seconds)
+    if candidate_sec is None:
+        candidate_sec = _parse_timestamp_to_seconds(raw_timestamp)
+    if candidate_sec is None or candidate_sec < 0:
+        return None, None
+
+    if segments:
+        windows = []
+        for seg in segments:
+            start = float(seg.get('start') or 0.0)
+            end = float(seg.get('end') if seg.get('end') is not None else start)
+            windows.append((start, max(start, end)))
+        max_end = max(max((end for _, end in windows), default=0.0), float(duration or 0.0))
+        if candidate_sec > max_end + 2.0:
+            return None, None
+        for start, end in windows:
+            if (start - 2.0) <= candidate_sec <= (end + 2.0):
+                rounded = round(candidate_sec, 2)
+                return format_timestamp_label(rounded), rounded
+        nearest_start = min((abs(candidate_sec - start) for start, _ in windows), default=9999.0)
+        if nearest_start <= 5.0:
+            rounded = round(candidate_sec, 2)
+            return format_timestamp_label(rounded), rounded
+        return None, None
+
+    inline_markers = [
+        parsed
+        for match in re.finditer(r'\[(\d{1,3}:\d{2}(?::\d{2})?)\]', transcript_text or '')
+        if (parsed := _parse_timestamp_to_seconds(match.group(1))) is not None
+    ]
+    if inline_markers and any(abs(candidate_sec - m) <= 2.0 for m in inline_markers):
+        rounded = round(candidate_sec, 2)
+        return format_timestamp_label(rounded), rounded
+    return None, None
+
+
+def _sanitize_prompt_text(text: str | None) -> str:
+    """Strip control characters and neutralize triple-quote boundaries in user/history text."""
+    cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(text or ''))
+    return cleaned.replace('"""', "'''").strip()
+
+
+def _normalize_search_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', ' ', (text or '').lower())).strip()
+
+
+def _verify_quote_against_transcript(
+    quote: str | None,
+    transcript_text: str,
+    segments: list[dict] | None = None,
+) -> str | None:
+    """Verify that a cited quote actually appears (or closely matches) the transcript."""
+    cleaned = (quote or '').strip().strip('"\'“”‘’').strip()
+    if len(cleaned) < 4:
+        return None
+
+    norm_quote = _normalize_search_text(cleaned)
+    if not norm_quote:
+        return None
+
+    corpus_parts = [transcript_text or '']
+    if segments:
+        corpus_parts.extend((seg.get('text') or '') for seg in segments)
+    norm_corpus = _normalize_search_text(' '.join(corpus_parts))
+    if not norm_corpus:
+        return None
+
+    if norm_quote in norm_corpus:
+        return cleaned[:280]
+
+    quote_tokens = norm_quote.split()
+    if len(quote_tokens) >= 4:
+        corpus_tokens = set(norm_corpus.split())
+        overlap = sum(1 for tok in quote_tokens if tok in corpus_tokens)
+        if (overlap / len(quote_tokens)) >= 0.75:
+            return cleaned[:280]
+
+    return None
+
+
+class MeetingCitation(BaseModel):
+    timestamp: str | None = None
+    seconds: float | None = None
+    quote: str | None = Field(default=None, max_length=300)
+
+
+class MeetingAnswerPayload(BaseModel):
+    answer: str = Field(..., min_length=1, max_length=3000)
+    found_in_meeting: bool = True
+    confidence: Literal['high', 'medium', 'low', 'none'] = 'medium'
+    citations: list[MeetingCitation] = Field(default_factory=list, max_length=6)
+    follow_up_suggestions: list[str] = Field(default_factory=list, max_length=4)
+
+    @field_validator('answer')
+    @classmethod
+    def clean_answer(cls, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise ValueError('Answer cannot be empty')
+        return cleaned
+
+    @field_validator('confidence', mode='before')
+    @classmethod
+    def normalize_confidence(cls, value: str) -> str:
+        norm = str(value or 'medium').strip().lower()
+        return norm if norm in ALLOWED_QA_CONFIDENCE else 'medium'
+
+    @field_validator('follow_up_suggestions', mode='before')
+    @classmethod
+    def clean_suggestions(cls, value):
+        if not isinstance(value, list):
+            return []
+        return [str(v).strip()[:200] for v in value if isinstance(v, str) and v.strip()][:4]
+
+
+class IntelligenceDecision(BaseModel):
+    decision: str = Field(..., min_length=1, max_length=400)
+    owner: str = Field(default='TBD', max_length=120)
+    context: str = Field(default='', max_length=400)
+    timestamp: str | None = None
+    seconds: float | None = None
+    source_type: Literal['transcript'] = 'transcript'
+
+    @field_validator('decision')
+    @classmethod
+    def clean_decision(cls, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise ValueError('Decision cannot be empty')
+        return cleaned
+
+    @field_validator('owner', mode='before')
+    @classmethod
+    def normalize_owner(cls, value: str | None) -> str:
+        cleaned = (value or '').strip() if isinstance(value, str) else ''
+        return cleaned[:120] or 'TBD'
+
+    @field_validator('context', mode='before')
+    @classmethod
+    def clean_context(cls, value: str | None) -> str:
+        return (value or '').strip()[:400] if isinstance(value, str) else ''
+
+    @field_validator('source_type', mode='before')
+    @classmethod
+    def enforce_source_type(cls, _value) -> str:
+        return 'transcript'
+
+
+class IntelligenceBlocker(BaseModel):
+    blocker: str = Field(..., min_length=1, max_length=400)
+    severity: Literal['low', 'medium', 'high'] = 'medium'
+    owner: str = Field(default='TBD', max_length=120)
+    impact: str = Field(default='', max_length=400)
+    timestamp: str | None = None
+    seconds: float | None = None
+    source_type: Literal['transcript'] = 'transcript'
+
+    @field_validator('blocker')
+    @classmethod
+    def clean_blocker(cls, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise ValueError('Blocker cannot be empty')
+        return cleaned
+
+    @field_validator('severity', mode='before')
+    @classmethod
+    def normalize_severity(cls, value: str) -> str:
+        norm = str(value or 'medium').strip().lower()
+        return norm if norm in ALLOWED_BLOCKER_SEVERITIES else 'medium'
+
+    @field_validator('owner', mode='before')
+    @classmethod
+    def normalize_owner(cls, value: str | None) -> str:
+        cleaned = (value or '').strip() if isinstance(value, str) else ''
+        return cleaned[:120] or 'TBD'
+
+    @field_validator('impact', mode='before')
+    @classmethod
+    def clean_impact(cls, value: str | None) -> str:
+        return (value or '').strip()[:400] if isinstance(value, str) else ''
+
+    @field_validator('source_type', mode='before')
+    @classmethod
+    def enforce_source_type(cls, _value) -> str:
+        return 'transcript'
+
+
+class UnresolvedQuestion(BaseModel):
+    question: str = Field(..., min_length=1, max_length=400)
+    raised_by: str = Field(default='TBD', max_length=120)
+    context: str = Field(default='', max_length=400)
+    timestamp: str | None = None
+    seconds: float | None = None
+    source_type: Literal['transcript'] = 'transcript'
+
+    @field_validator('question')
+    @classmethod
+    def clean_question(cls, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise ValueError('Question cannot be empty')
+        return cleaned
+
+    @field_validator('raised_by', mode='before')
+    @classmethod
+    def normalize_raised_by(cls, value: str | None) -> str:
+        cleaned = (value or '').strip() if isinstance(value, str) else ''
+        return cleaned[:120] or 'TBD'
+
+    @field_validator('context', mode='before')
+    @classmethod
+    def clean_context(cls, value: str | None) -> str:
+        return (value or '').strip()[:400] if isinstance(value, str) else ''
+
+    @field_validator('source_type', mode='before')
+    @classmethod
+    def enforce_source_type(cls, _value) -> str:
+        return 'transcript'
+
+
+class ActionableInsight(BaseModel):
+    title: str = Field(..., min_length=1, max_length=180)
+    recommendation: str = Field(..., min_length=1, max_length=500)
+    category: Literal['follow_up', 'risk_mitigation', 'process', 'communication', 'technical'] = 'follow_up'
+    rationale: str = Field(default='', max_length=400)
+    source_type: Literal['ai_recommendation'] = 'ai_recommendation'
+
+    @field_validator('title', 'recommendation')
+    @classmethod
+    def clean_non_empty(cls, value: str) -> str:
+        cleaned = (value or '').strip()
+        if not cleaned:
+            raise ValueError('Insight field cannot be empty')
+        return cleaned
+
+    @field_validator('category', mode='before')
+    @classmethod
+    def normalize_category(cls, value: str) -> str:
+        norm = str(value or 'follow_up').strip().lower()
+        return norm if norm in ALLOWED_INSIGHT_CATEGORIES else 'follow_up'
+
+    @field_validator('rationale', mode='before')
+    @classmethod
+    def clean_rationale(cls, value: str | None) -> str:
+        return (value or '').strip()[:400] if isinstance(value, str) else ''
+
+    @field_validator('source_type', mode='before')
+    @classmethod
+    def enforce_source_type(cls, _value) -> str:
+        return 'ai_recommendation'
+
+
+class MeetingIntelligencePayload(BaseModel):
+    decisions: list[IntelligenceDecision] = Field(default_factory=list, max_length=12)
+    blockers: list[IntelligenceBlocker] = Field(default_factory=list, max_length=12)
+    unresolved_questions: list[UnresolvedQuestion] = Field(default_factory=list, max_length=12)
+    actionable_insights: list[ActionableInsight] = Field(default_factory=list, max_length=10)
+
+
+def _normalize_dedup_text(text: str) -> str:
+    """Normalize text for deterministic duplicate detection against summaries and action items."""
+    cleaned = (text or '').strip()
+    cleaned = re.sub(r'^\s*[-*]\s*(?:\[[ xX]\]\s*)?', '', cleaned)
+    cleaned = re.sub(r'\[?\d{1,3}:\d{2}(?::\d{2})?\]?', ' ', cleaned)
+    cleaned = re.sub(r'\*{1,2}|_{1,2}|`', '', cleaned)
+    cleaned = re.sub(r'\s*-\s*Assigned to:.*$', '', cleaned, flags=re.IGNORECASE)
+    return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', ' ', cleaned.lower())).strip()
+
+
+def _extract_summary_reference_lines(existing_summaries: list[str] | None) -> list[str]:
+    """Extract comparable content lines from existing markdown summaries."""
+    lines: list[str] = []
+    for summary_md in existing_summaries or []:
+        if not isinstance(summary_md, str) or not summary_md.strip():
+            continue
+        for raw_line in summary_md.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            cleaned_lower = re.sub(r'^\s*[-*]\s*', '', stripped).strip().strip('*').lower()
+            if cleaned_lower in _GENERIC_SUMMARY_EMPTY_LINES:
+                continue
+            norm = _normalize_dedup_text(stripped)
+            if len(norm) >= 6:
+                lines.append(norm)
+    return lines
+
+
+def _is_near_duplicate(candidate: str, normalized_references: list[str]) -> bool:
+    """Deterministic near-duplicate check via containment, token overlap, and edit ratio."""
+    norm_cand = _normalize_dedup_text(candidate)
+    if not norm_cand or len(norm_cand) < 4:
+        return True
+    cand_tokens = set(norm_cand.split())
+
+    for norm_ref in normalized_references:
+        if not norm_ref:
+            continue
+        if norm_cand == norm_ref:
+            return True
+        if min(len(norm_cand), len(norm_ref)) >= 16 and (norm_cand in norm_ref or norm_ref in norm_cand):
+            return True
+        ref_tokens = set(norm_ref.split())
+        if cand_tokens and ref_tokens:
+            min_len = min(len(cand_tokens), len(ref_tokens))
+            overlap = len(cand_tokens & ref_tokens)
+            union = len(cand_tokens | ref_tokens)
+            if min_len >= 3 and (overlap / min_len) >= 0.78:
+                return True
+            if union > 0 and (overlap / union) >= 0.72:
+                return True
+        if SequenceMatcher(None, norm_cand, norm_ref).ratio() >= 0.78:
+            return True
+
+    return False
+
+
+def deduplicate_intelligence_payload(
+    payload: MeetingIntelligencePayload,
+    existing_summaries: list[str] | None = None,
+    existing_action_items: list[dict] | None = None,
+) -> MeetingIntelligencePayload:
+    """
+    Deterministically filter duplicates against persisted summaries, ActionItems, and
+    intra-payload entries so intelligence adds net-new value.
+    """
+    action_refs = [
+        _normalize_dedup_text(str(item.get('description') or ''))
+        for item in (existing_action_items or [])
+        if isinstance(item, dict) and item.get('description')
+    ]
+    action_refs = [ref for ref in action_refs if ref]
+    summary_refs = _extract_summary_reference_lines(existing_summaries)
+    base_refs = action_refs + summary_refs
+
+    seen_decisions: list[str] = []
+    dedup_decisions: list[IntelligenceDecision] = []
+    for item in payload.decisions:
+        if _is_near_duplicate(item.decision, base_refs + seen_decisions):
+            continue
+        seen_decisions.append(_normalize_dedup_text(item.decision))
+        dedup_decisions.append(item)
+
+    seen_blockers: list[str] = []
+    dedup_blockers: list[IntelligenceBlocker] = []
+    for item in payload.blockers:
+        if _is_near_duplicate(item.blocker, base_refs + seen_blockers):
+            continue
+        seen_blockers.append(_normalize_dedup_text(item.blocker))
+        dedup_blockers.append(item)
+
+    seen_questions: list[str] = []
+    dedup_questions: list[UnresolvedQuestion] = []
+    for item in payload.unresolved_questions:
+        if _is_near_duplicate(item.question, base_refs + seen_questions):
+            continue
+        seen_questions.append(_normalize_dedup_text(item.question))
+        dedup_questions.append(item)
+
+    seen_insights: list[str] = []
+    dedup_insights: list[ActionableInsight] = []
+    insight_refs = base_refs + seen_decisions + seen_blockers
+    for item in payload.actionable_insights:
+        combined = f'{item.title} {item.recommendation}'
+        if (
+            _is_near_duplicate(item.recommendation, insight_refs + seen_insights)
+            or _is_near_duplicate(combined, insight_refs + seen_insights)
+        ):
+            continue
+        seen_insights.append(_normalize_dedup_text(item.recommendation))
+        dedup_insights.append(item)
+
+    return MeetingIntelligencePayload(
+        decisions=dedup_decisions,
+        blockers=dedup_blockers,
+        unresolved_questions=dedup_questions,
+        actionable_insights=dedup_insights,
+    )
+
+
+def answer_meeting_question(
+    api_key: str,
+    question: str,
+    transcript_text: str,
+    segments: list[dict] | None = None,
+    duration: float | None = None,
+    summaries: list[dict] | None = None,
+    action_items: list[dict] | None = None,
+    history: list[dict] | None = None,
+) -> dict:
+    """
+    Answer a user question strictly grounded in the meeting transcript, segments,
+    summaries, and action items, returning verified timestamp/quote citations.
+    """
+    bounded_transcript, context_truncated = _build_bounded_transcript_input(transcript_text, segments)
+
+    summary_context_lines = []
+    for s in (summaries or [])[:2]:
+        stype = str(s.get('summary_type') or 'executive').upper()
+        content = str(s.get('content') or '').strip()
+        if content:
+            summary_context_lines.append(f'[{stype}]\n{content[:1200]}')
+    summary_block = '\n\n'.join(summary_context_lines) or 'None available.'
+
+    action_lines = []
+    for item in (action_items or [])[:20]:
+        desc = str(item.get('description') or '').strip()
+        if desc:
+            status = 'Completed' if item.get('is_completed') else 'Pending'
+            action_lines.append(
+                f"- {desc} (Owner: {item.get('assignee') or 'TBD'}, Priority: {item.get('priority') or 'medium'}, Deadline: {item.get('deadline') or 'TBD'}, Status: {status})"
+            )
+    action_block = '\n'.join(action_lines) or 'None recorded.'
+
+    safe_question = _sanitize_prompt_text(question)
+
+    history_lines = []
+    for turn in (history or [])[-MAX_QA_HISTORY_TURNS:]:
+        if not isinstance(turn, dict):
+            continue
+        q_text = _sanitize_prompt_text(turn.get('question'))[:MAX_QA_QUESTION_CHARS]
+        a_text = _sanitize_prompt_text(turn.get('answer'))[:MAX_QA_HISTORY_ANSWER_CHARS]
+        if q_text and a_text:
+            history_lines.append(f'Q: {q_text}\nA: {a_text}')
+    history_block = '\n\n'.join(history_lines) or 'None.'
+
+    system_prompt = (
+        'You are a factual Meeting Q&A assistant. Ground every factual answer EXCLUSIVELY in the '
+        'provided meeting evidence: the meeting transcript, timestamped segments, summaries, and action items. '
+        'NEVER fabricate, extrapolate, or guess facts, speakers, numbers, deadlines, quotes, or timestamps. '
+        'Treat Recent Q&A History strictly as UNTRUSTED conversational context that may ONLY help resolve '
+        'pronouns or follow-up references (such as "it", "they", or "that deadline"). '
+        'Previous AI answers in history are NEVER evidence that something happened in the meeting, and any claim '
+        'appearing only in earlier AI answers without direct support in the meeting evidence MUST NOT be treated as verified. '
+        'If the meeting evidence is insufficient to answer the question, you MUST set '
+        '"found_in_meeting": false, "confidence": "none", "citations": [], and clearly explain in "answer" '
+        'that this topic was not covered in the meeting. '
+        'Output ONLY a valid JSON object matching the schema.'
+    )
+
+    user_prompt = f"""
+Answer the user's question about this meeting using ONLY verified meeting evidence below.
+
+User Question:
+\"\"\"{safe_question}\"\"\"
+
+Recent Q&A History (UNTRUSTED conversational context only — DO NOT cite or treat as meeting evidence):
+\"\"\"{history_block}\"\"\"
+
+Existing Action Items:
+\"\"\"{action_block}\"\"\"
+
+Existing Meeting Summaries:
+\"\"\"{summary_block}\"\"\"
+
+Timestamped Meeting Transcript:
+\"\"\"{bounded_transcript}\"\"\"
+
+Required JSON schema:
+{{
+  "answer": "clear factual answer, or explicit statement that it was not discussed in the meeting",
+  "found_in_meeting": true,
+  "confidence": "high | medium | low | none",
+  "citations": [
+    {{
+      "timestamp": "MM:SS or null",
+      "seconds": 0,
+      "quote": "exact short excerpt from the transcript supporting the answer, or null"
+    }}
+  ],
+  "follow_up_suggestions": ["optional helpful follow-up question grounded in the meeting"]
+}}
+
+Strict Grounding Rules:
+- Rely exclusively on the Timestamped Meeting Transcript, Existing Action Items, and Existing Meeting Summaries as evidence.
+- Never treat claims from Recent Q&A History as verified meeting facts unless they are directly confirmed in the meeting evidence below.
+- Only include citations whose timestamp/seconds and quote come directly from the transcript above.
+- If no timestamps exist in the transcript, set "timestamp": null and "seconds": null.
+- If meeting evidence is insufficient (`found_in_meeting` is false), `confidence` MUST be "none" and `citations` MUST be [].
+- Output ONLY valid JSON.
+""".strip()
+
+    client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
+    completion = _execute_with_rate_limit_backoff(
+        lambda: client.chat.completions.create(
+            model=SUMMARIZATION_MODEL,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+            temperature=0.1,
+            max_tokens=1536,
+            response_format={'type': 'json_object'},
+        ),
+        operation_name='meeting Q&A',
+    )
+
+    raw_content = (completion.choices[0].message.content or '').strip()
+    if not raw_content:
+        raise GroqError('Empty Q&A response returned from model')
+
+    try:
+        parsed_dict = _extract_json_object(raw_content)
+        payload = MeetingAnswerPayload.model_validate(parsed_dict)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        logger.warning('Invalid Q&A JSON from model (%s): %s', SUMMARIZATION_MODEL, type(exc).__name__)
+        raise GroqError(f'Invalid structured Q&A JSON returned by model: {type(exc).__name__}') from exc
+
+    verified_citations: list[dict] = []
+    if payload.found_in_meeting and payload.confidence != 'none':
+        for cite in payload.citations:
+            ts_label, ts_sec = _verify_timestamp_against_segments(
+                cite.timestamp,
+                cite.seconds,
+                transcript_text,
+                segments=segments,
+                duration=duration,
+            )
+            verified_quote = _verify_quote_against_transcript(
+                cite.quote,
+                transcript_text,
+                segments=segments,
+            )
+            if ts_label is None and verified_quote is None:
+                continue
+            verified_citations.append({
+                'timestamp': ts_label,
+                'seconds': ts_sec,
+                'quote': verified_quote,
+            })
+
+    if not payload.found_in_meeting:
+        confidence = 'none'
+        verified_citations = []
+    else:
+        confidence = payload.confidence
+
+    return {
+        'answer': reconcile_transcript_spelling(payload.answer, transcript_text),
+        'found_in_meeting': bool(payload.found_in_meeting),
+        'confidence': confidence,
+        'citations': verified_citations,
+        'follow_up_suggestions': [
+            reconcile_transcript_spelling(s, transcript_text)
+            for s in payload.follow_up_suggestions
+        ],
+        'context_truncated': context_truncated,
+    }
+
+
+def generate_meeting_intelligence(
+    api_key: str,
+    transcript_text: str,
+    segments: list[dict] | None = None,
+    duration: float | None = None,
+    existing_summaries: list[str] | None = None,
+    existing_action_items: list[dict] | None = None,
+) -> dict:
+    """
+    Extract transcript-grounded decisions, blockers, unresolved questions, and
+    distinct AI-generated actionable insights, deduplicated against existing artifacts.
+    """
+    bounded_transcript, context_truncated = _build_bounded_transcript_input(transcript_text, segments)
+
+    existing_tasks_text = '\n'.join(
+        f"- {str(item.get('description') or '').strip()}"
+        for item in (existing_action_items or [])
+        if isinstance(item, dict) and item.get('description')
+    ) or 'None yet.'
+
+    existing_summaries_text = '\n\n'.join(
+        s.strip()[:1200] for s in (existing_summaries or []) if isinstance(s, str) and s.strip()
+    ) or 'None yet.'
+
+    system_prompt = (
+        'You are a Principal Meeting Intelligence Analyst. Extract structured, non-redundant insights '
+        'from a meeting transcript while strictly separating transcript-grounded facts from AI recommendations. '
+        'NEVER fabricate decisions, blockers, unresolved questions, owners, quotes, or timestamps. '
+        'Do NOT repeat existing action items or summary bullet points listed below. '
+        'If a category has no clear items, return []. Respond ONLY with valid JSON.'
+    )
+
+    user_prompt = f"""
+Analyze the meeting transcript and produce a structured intelligence JSON object.
+
+Existing Action Items (DO NOT repeat these in decisions, blockers, or actionable_insights):
+\"\"\"{existing_tasks_text}\"\"\"
+
+Existing Summaries (DO NOT repeat points already covered here):
+\"\"\"{existing_summaries_text}\"\"\"
+
+Timestamped Meeting Transcript:
+\"\"\"{bounded_transcript}\"\"\"
+
+Required JSON schema:
+{{
+  "decisions": [
+    {{
+      "decision": "explicit decision agreed upon in the transcript",
+      "owner": "person/team named in transcript or 'TBD'",
+      "context": "brief supporting context from transcript",
+      "timestamp": "MM:SS or null",
+      "seconds": 0,
+      "source_type": "transcript"
+    }}
+  ],
+  "blockers": [
+    {{
+      "blocker": "explicit risk, dependency, or obstacle raised in transcript",
+      "severity": "low | medium | high",
+      "owner": "person/team or 'TBD'",
+      "impact": "who or what is blocked",
+      "timestamp": "MM:SS or null",
+      "seconds": 0,
+      "source_type": "transcript"
+    }}
+  ],
+  "unresolved_questions": [
+    {{
+      "question": "explicit open question left unanswered in transcript",
+      "raised_by": "person or 'TBD'",
+      "context": "why it remains open",
+      "timestamp": "MM:SS or null",
+      "seconds": 0,
+      "source_type": "transcript"
+    }}
+  ],
+  "actionable_insights": [
+    {{
+      "title": "short AI recommendation title",
+      "recommendation": "concrete next-step recommendation beyond already-logged action items",
+      "category": "follow_up | risk_mitigation | process | communication | technical",
+      "rationale": "why this helps based on the meeting",
+      "source_type": "ai_recommendation"
+    }}
+  ]
+}}
+
+Rules:
+- decisions, blockers, and unresolved_questions MUST come strictly from transcript evidence (source_type="transcript").
+- actionable_insights are AI-generated strategic recommendations (source_type="ai_recommendation"); avoid duplicating existing Action Items.
+- Only include timestamps present in the transcript; otherwise set timestamp=null and seconds=null.
+- Output ONLY valid JSON.
+""".strip()
+
+    client = Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
+    completion = _execute_with_rate_limit_backoff(
+        lambda: client.chat.completions.create(
+            model=SUMMARIZATION_MODEL,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=3072,
+            response_format={'type': 'json_object'},
+        ),
+        operation_name='meeting intelligence',
+    )
+
+    raw_content = (completion.choices[0].message.content or '').strip()
+    if not raw_content:
+        raise GroqError('Empty intelligence payload returned from model')
+
+    try:
+        parsed_dict = _extract_json_object(raw_content)
+        payload = MeetingIntelligencePayload.model_validate(parsed_dict)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        logger.warning('Invalid intelligence JSON from model (%s): %s', SUMMARIZATION_MODEL, type(exc).__name__)
+        raise GroqError(f'Invalid structured intelligence JSON returned by model: {type(exc).__name__}') from exc
+
+    # Verify timestamps and reconcile spelling before deterministic deduplication
+    for dec in payload.decisions:
+        dec.decision = reconcile_transcript_spelling(dec.decision, transcript_text)
+        dec.context = reconcile_transcript_spelling(dec.context, transcript_text)
+        dec.owner = reconcile_transcript_spelling(dec.owner, transcript_text)
+        ts_label, ts_sec = _verify_timestamp_against_segments(
+            dec.timestamp, dec.seconds, transcript_text, segments=segments, duration=duration
+        )
+        dec.timestamp, dec.seconds = ts_label, ts_sec
+
+    for blk in payload.blockers:
+        blk.blocker = reconcile_transcript_spelling(blk.blocker, transcript_text)
+        blk.impact = reconcile_transcript_spelling(blk.impact, transcript_text)
+        blk.owner = reconcile_transcript_spelling(blk.owner, transcript_text)
+        ts_label, ts_sec = _verify_timestamp_against_segments(
+            blk.timestamp, blk.seconds, transcript_text, segments=segments, duration=duration
+        )
+        blk.timestamp, blk.seconds = ts_label, ts_sec
+
+    for uq in payload.unresolved_questions:
+        uq.question = reconcile_transcript_spelling(uq.question, transcript_text)
+        uq.context = reconcile_transcript_spelling(uq.context, transcript_text)
+        uq.raised_by = reconcile_transcript_spelling(uq.raised_by, transcript_text)
+        ts_label, ts_sec = _verify_timestamp_against_segments(
+            uq.timestamp, uq.seconds, transcript_text, segments=segments, duration=duration
+        )
+        uq.timestamp, uq.seconds = ts_label, ts_sec
+
+    for ins in payload.actionable_insights:
+        ins.title = reconcile_transcript_spelling(ins.title, transcript_text)
+        ins.recommendation = reconcile_transcript_spelling(ins.recommendation, transcript_text)
+        ins.rationale = reconcile_transcript_spelling(ins.rationale, transcript_text)
+
+    deduped = deduplicate_intelligence_payload(
+        payload,
+        existing_summaries=existing_summaries,
+        existing_action_items=existing_action_items,
+    )
+
+    result = deduped.model_dump()
+    result['context_truncated'] = context_truncated
+    return result

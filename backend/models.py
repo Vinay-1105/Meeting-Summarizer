@@ -45,6 +45,8 @@ class Meeting(db.Model):
     is_pinned = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     is_favorite = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     is_archived = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    intelligence_json = db.Column(db.Text, nullable=True)
+    intelligence_updated_at = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), default=utc_now)
     status = db.Column(db.String(50), default='uploaded')  # uploaded, transcribing, transcribed, summarizing, completed, failed
 
@@ -80,6 +82,41 @@ class Meeting(db.Model):
         backend_name = current_app.config.get('STORAGE_BACKEND') if has_app_context() else None
         return is_audio_reference_available(self.file_path, backend_name=backend_name)
 
+    def parsed_intelligence(self) -> dict | None:
+        """Safely deserialize cached Phase 8 intelligence JSON with normalized updated_at."""
+        if not self.intelligence_json:
+            return None
+        try:
+            data = json.loads(self.intelligence_json)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        updated_iso = None
+        if self.intelligence_updated_at:
+            dt = self.intelligence_updated_at
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            updated_iso = f"{dt.isoformat()}Z"
+
+        return {
+            'decisions': data.get('decisions') if isinstance(data.get('decisions'), list) else [],
+            'blockers': data.get('blockers') if isinstance(data.get('blockers'), list) else [],
+            'unresolved_questions': (
+                data.get('unresolved_questions')
+                if isinstance(data.get('unresolved_questions'), list)
+                else []
+            ),
+            'actionable_insights': (
+                data.get('actionable_insights')
+                if isinstance(data.get('actionable_insights'), list)
+                else []
+            ),
+            'context_truncated': bool(data.get('context_truncated', False)),
+            'updated_at': updated_iso,
+        }
+
     def to_dict(self, include_details: bool = False):
         """Serialize Meeting record to dictionary format for JSON responses."""
         created_at_iso = None
@@ -114,6 +151,7 @@ class Meeting(db.Model):
                 summary_rec.summary_type: summary_rec.to_dict()
                 for summary_rec in self.summaries
             }
+            payload['intelligence'] = self.parsed_intelligence()
 
         return payload
 

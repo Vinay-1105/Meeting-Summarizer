@@ -128,6 +128,7 @@ def run_schema_migrations() -> None:
     # Ensure core & new tables exist (safe when tables already exist)
     db.create_all()
     default_false_sql = 'FALSE' if engine.dialect.name == 'postgresql' else '0'
+    datetime_col_type = 'TIMESTAMP WITH TIME ZONE' if engine.dialect.name == 'postgresql' else 'DATETIME'
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -161,6 +162,10 @@ def run_schema_migrations() -> None:
                 conn.execute(text(
                     f'ALTER TABLE meetings ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT {default_false_sql}'
                 ))
+            if 'intelligence_json' not in existing_cols:
+                conn.execute(text('ALTER TABLE meetings ADD COLUMN intelligence_json TEXT'))
+            if 'intelligence_updated_at' not in existing_cols:
+                conn.execute(text(f'ALTER TABLE meetings ADD COLUMN intelligence_updated_at {datetime_col_type}'))
 
         if 'action_items' in existing_tables:
             ai_cols = {col['name'] for col in inspector.get_columns('action_items')}
@@ -304,6 +309,24 @@ def run_schema_migrations() -> None:
             db.session.execute(
                 text('INSERT INTO schema_migrations (version, applied_at) VALUES (:v, :ts)'),
                 {'v': migration_7, 'ts': datetime.now(timezone.utc).isoformat()},
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
+    # Phase 8: record meeting intelligence schema rollout
+    migration_8 = 'phase8_meeting_intelligence_v1'
+    applied_8 = db.session.execute(
+        text('SELECT 1 FROM schema_migrations WHERE version = :v'),
+        {'v': migration_8},
+    ).fetchone()
+
+    if not applied_8:
+        try:
+            db.session.execute(
+                text('INSERT INTO schema_migrations (version, applied_at) VALUES (:v, :ts)'),
+                {'v': migration_8, 'ts': datetime.now(timezone.utc).isoformat()},
             )
             db.session.commit()
         except Exception:

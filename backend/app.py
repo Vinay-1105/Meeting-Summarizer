@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -29,9 +30,15 @@ from werkzeug.utils import secure_filename
 from ai_service import (
     ALLOWED_PRIORITIES,
     GROQ_TIMEOUT_SECONDS,
+    MAX_QA_HISTORY_ANSWER_CHARS,
+    MAX_QA_HISTORY_TOTAL_CHARS,
+    MAX_QA_HISTORY_TURNS,
+    MAX_QA_QUESTION_CHARS,
     SUMMARIZATION_MODEL,
     WHISPER_MODEL,
+    answer_meeting_question,
     generate_followup_email,
+    generate_meeting_intelligence,
     generate_structured_summary,
     normalize_summary_type,
 )
@@ -433,6 +440,58 @@ def _commit_or_rollback() -> bool:
         return False
 
 
+def _clear_meeting_intelligence_cache(meeting: Meeting) -> None:
+    """Clear persisted intelligence cache when underlying meeting summaries or task descriptions change."""
+    meeting.intelligence_json = None
+    meeting.intelligence_updated_at = None
+
+
+def _validate_qa_history(raw_history) -> tuple[list[dict] | None, str | None]:
+    """Validate optional Q&A conversation history structure, turn cap, and character budgets."""
+    if raw_history is None:
+        return [], None
+
+    if not isinstance(raw_history, list):
+        return None, 'history must be an array of Q&A turns.'
+
+    if len(raw_history) > MAX_QA_HISTORY_TURNS:
+        return None, f'history cannot exceed {MAX_QA_HISTORY_TURNS} turns.'
+
+    normalized_history: list[dict] = []
+    total_chars = 0
+
+    for idx, turn in enumerate(raw_history):
+        if not isinstance(turn, dict):
+            return None, f'history[{idx}] must be a JSON object.'
+
+        if 'question' not in turn or 'answer' not in turn:
+            return None, f'history[{idx}] must contain both question and answer strings.'
+
+        q_val = turn.get('question')
+        a_val = turn.get('answer')
+        if not isinstance(q_val, str) or not isinstance(a_val, str):
+            return None, f'history[{idx}] question and answer must be strings.'
+
+        q_clean = q_val.strip()
+        a_clean = a_val.strip()
+        if not q_clean or not a_clean:
+            return None, f'history[{idx}] question and answer must be non-empty strings.'
+
+        if len(q_clean) > MAX_QA_QUESTION_CHARS:
+            return None, f'history[{idx}].question cannot exceed {MAX_QA_QUESTION_CHARS} characters.'
+
+        if len(a_clean) > MAX_QA_HISTORY_ANSWER_CHARS:
+            return None, f'history[{idx}].answer cannot exceed {MAX_QA_HISTORY_ANSWER_CHARS} characters.'
+
+        total_chars += len(q_clean) + len(a_clean)
+        if total_chars > MAX_QA_HISTORY_TOTAL_CHARS:
+            return None, f'history total length cannot exceed {MAX_QA_HISTORY_TOTAL_CHARS} characters.'
+
+        normalized_history.append({'question': q_clean, 'answer': a_clean})
+
+    return normalized_history, None
+
+
 def _enrich_action_item_dict(item: ActionItem, meeting_created_at=None) -> dict:
     payload = item.to_dict()
     anchor_date = _to_app_date(meeting_created_at or item.created_at)
@@ -534,6 +593,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     flask_app.config['RATE_LIMIT_TRANSCRIBE'] = os.getenv('RATE_LIMIT_TRANSCRIBE', '10 per minute')
     flask_app.config['RATE_LIMIT_SUMMARIZE'] = os.getenv('RATE_LIMIT_SUMMARIZE', '15 per minute')
     flask_app.config['RATE_LIMIT_FOLLOWUP_EMAIL'] = os.getenv('RATE_LIMIT_FOLLOWUP_EMAIL', '15 per minute')
+    flask_app.config['RATE_LIMIT_ASK'] = os.getenv('RATE_LIMIT_ASK', '20 per minute')
+    flask_app.config['RATE_LIMIT_INTELLIGENCE'] = os.getenv('RATE_LIMIT_INTELLIGENCE', '15 per minute')
 
     if test_config:
         test_overrides = dict(test_config)
@@ -900,6 +961,8 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
             meeting.language = language
             meeting.duration = float(duration) if duration is not None else None
             meeting.status = 'transcribed'
+            meeting.intelligence_json = None
+            meeting.intelligence_updated_at = None
 
             db.session.execute(
                 db.delete(TranscriptSegment).where(TranscriptSegment.meeting_id == meeting.id)
@@ -1072,6 +1135,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                             )
                         )
 
+                _clear_meeting_intelligence_cache(meeting)
                 db.session.commit()
                 db.session.refresh(meeting)
                 flask_app.logger.info('Summary generated for meeting_id=%s style=%s', meeting.id, summary_type)
@@ -1523,6 +1587,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         )
         try:
             db.session.add(item)
+            _clear_meeting_intelligence_cache(meeting)
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
@@ -1568,8 +1633,13 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         if not item:
             return jsonify({'error': 'Action item not found for this meeting.'}), 404
 
+        description_changed = (
+            'description' in cleaned and cleaned['description'] != item.description
+        )
         for field, value in cleaned.items():
             setattr(item, field, value)
+        if description_changed:
+            _clear_meeting_intelligence_cache(meeting)
 
         try:
             db.session.commit()
@@ -1611,6 +1681,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
 
         try:
             db.session.delete(item)
+            _clear_meeting_intelligence_cache(meeting)
             db.session.commit()
         except SQLAlchemyError:
             db.session.rollback()
@@ -1794,6 +1865,194 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                 meeting_id=meeting_id,
             )
             return jsonify({'error': user_msg}), status_code
+
+    @flask_app.route('/api/meetings/<raw_meeting_id>/ask', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_ASK'])
+    def ask_meeting_question(raw_meeting_id: str):
+        """Answer a user question grounded strictly in a meeting's transcript and records."""
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        raw_question = data.get('question')
+        if not isinstance(raw_question, str):
+            return jsonify({'error': 'question must be a non-empty string.'}), 400
+        question = raw_question.strip()
+        if not question:
+            return jsonify({'error': 'question must be a non-empty string.'}), 400
+        if len(question) > MAX_QA_QUESTION_CHARS:
+            return jsonify({
+                'error': f'question cannot exceed {MAX_QA_QUESTION_CHARS} characters.'
+            }), 400
+
+        normalized_history, history_err = _validate_qa_history(data.get('history'))
+        if history_err:
+            return jsonify({'error': history_err}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(
+                selectinload(Meeting.segments),
+                selectinload(Meeting.summaries),
+                selectinload(Meeting.action_items),
+            )
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        if not (meeting.transcript or '').strip():
+            return jsonify({
+                'error': 'Meeting has not been transcribed yet. Please transcribe the meeting first.'
+            }), 400
+
+        groq_api_key = _get_configured_groq_key()
+        if not groq_api_key:
+            flask_app.logger.error('Missing GROQ_API_KEY configuration on /ask meeting_id=%s', meeting_id)
+            return jsonify({
+                'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
+            }), 500
+
+        try:
+            qa_result = answer_meeting_question(
+                api_key=groq_api_key,
+                question=question,
+                transcript_text=meeting.transcript,
+                segments=[seg.to_dict() for seg in meeting.segments],
+                duration=meeting.duration,
+                summaries=[
+                    {'summary_type': s.summary_type, 'content': s.content_markdown}
+                    for s in meeting.summaries
+                ],
+                action_items=[item.to_dict() for item in meeting.action_items],
+                history=normalized_history,
+            )
+            flask_app.logger.info(
+                'Meeting Q&A completed for meeting_id=%s found=%s confidence=%s citations=%s',
+                meeting.id,
+                qa_result.get('found_in_meeting'),
+                qa_result.get('confidence'),
+                len(qa_result.get('citations') or []),
+            )
+            return jsonify({
+                'meeting_id': meeting.id,
+                'question': question,
+                'model': SUMMARIZATION_MODEL,
+                **qa_result,
+            }), 200
+        except Exception as exc:
+            user_msg, status_code = _map_groq_error(
+                exc,
+                'meeting Q&A',
+                flask_app.logger,
+                meeting_id=meeting_id,
+            )
+            return jsonify({'error': user_msg}), status_code
+
+    @flask_app.route('/api/meetings/<raw_meeting_id>/intelligence', methods=['POST'])
+    @app_limiter.limit(lambda: flask_app.config['RATE_LIMIT_INTELLIGENCE'])
+    def extract_meeting_intelligence(raw_meeting_id: str):
+        """
+        Return cached or freshly extracted structured intelligence (decisions, blockers,
+        unresolved questions, and AI actionable insights) for a transcribed meeting.
+        """
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        data, json_err = _parse_json_dict(allow_empty=True)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        refresh = data.get('refresh', False)
+        if not isinstance(refresh, bool):
+            return jsonify({'error': 'refresh must be a boolean.'}), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(
+                selectinload(Meeting.segments),
+                selectinload(Meeting.summaries),
+                selectinload(Meeting.action_items),
+            )
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        if not (meeting.transcript or '').strip():
+            return jsonify({
+                'error': 'Meeting has not been transcribed yet. Please transcribe the meeting first.'
+            }), 400
+
+        if not refresh:
+            cached = meeting.parsed_intelligence()
+            if cached is not None:
+                return jsonify({
+                    'meeting_id': meeting.id,
+                    'model': SUMMARIZATION_MODEL,
+                    'cached': True,
+                    'intelligence': cached,
+                }), 200
+
+        groq_api_key = _get_configured_groq_key()
+        if not groq_api_key:
+            flask_app.logger.error('Missing GROQ_API_KEY configuration on /intelligence meeting_id=%s', meeting_id)
+            return jsonify({
+                'error': 'GROQ_API_KEY is not configured. Please set a valid Groq API key in backend/.env.'
+            }), 500
+
+        existing_summaries = [s.content_markdown for s in meeting.summaries if (s.content_markdown or '').strip()]
+        if not existing_summaries and (meeting.summary or '').strip():
+            existing_summaries = [meeting.summary]
+
+        try:
+            intelligence_data = generate_meeting_intelligence(
+                api_key=groq_api_key,
+                transcript_text=meeting.transcript,
+                segments=[seg.to_dict() for seg in meeting.segments],
+                duration=meeting.duration,
+                existing_summaries=existing_summaries,
+                existing_action_items=[item.to_dict() for item in meeting.action_items],
+            )
+        except Exception as exc:
+            user_msg, status_code = _map_groq_error(
+                exc,
+                'meeting intelligence extraction',
+                flask_app.logger,
+                meeting_id=meeting_id,
+            )
+            return jsonify({'error': user_msg}), status_code
+
+        now_utc = datetime.now(timezone.utc)
+        try:
+            meeting.intelligence_json = json.dumps(intelligence_data, ensure_ascii=False)
+            meeting.intelligence_updated_at = now_utc
+            db.session.commit()
+            db.session.refresh(meeting)
+        except SQLAlchemyError:
+            db.session.rollback()
+            flask_app.logger.error('Failed to persist intelligence for meeting_id=%s', meeting_id)
+            return jsonify({'error': 'Failed to save meeting intelligence to the database.'}), 500
+
+        flask_app.logger.info(
+            'Meeting intelligence generated for meeting_id=%s decisions=%s blockers=%s insights=%s',
+            meeting.id,
+            len(intelligence_data.get('decisions') or []),
+            len(intelligence_data.get('blockers') or []),
+            len(intelligence_data.get('actionable_insights') or []),
+        )
+        return jsonify({
+            'message': 'Meeting intelligence generated successfully',
+            'meeting_id': meeting.id,
+            'model': SUMMARIZATION_MODEL,
+            'cached': False,
+            'intelligence': meeting.parsed_intelligence(),
+        }), 200
 
     @flask_app.route('/api/meetings/<raw_meeting_id>', methods=['DELETE'])
     def delete_meeting(raw_meeting_id: str):
