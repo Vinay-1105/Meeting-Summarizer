@@ -13,6 +13,7 @@ import {
 export default function FollowUpEmailModal({
   isOpen,
   meetingTitle,
+  downloadFilename = null,
   summaryType = 'executive',
   draft,
   isGenerating = false,
@@ -57,7 +58,7 @@ export default function FollowUpEmailModal({
 
   const handleDownloadTxt = () => {
     if (!hasContent) return;
-    const baseName = (meetingTitle || 'meeting').replace(/\.[^/.]+$/, '');
+    const baseName = (downloadFilename || meetingTitle || 'meeting').replace(/\.[^/.]+$/, '');
     const blob = new Blob([`${fullEmailText}\n`], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

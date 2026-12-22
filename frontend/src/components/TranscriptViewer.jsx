@@ -42,6 +42,7 @@ export default function TranscriptViewer({
   initialAudioError = null,
   isLoading = false,
   filename,
+  displayTitle = null,
   onSummarize,
   isSummarizing
 }) {
@@ -144,10 +145,15 @@ export default function TranscriptViewer({
             <span>{wordCount.toLocaleString()} words</span>
             <span>·</span>
             <span>~{estimatedReadTime} min read</span>
-            {filename && (
+            {(displayTitle || filename) && (
               <>
                 <span>·</span>
-                <span className="truncate max-w-full sm:max-w-[280px] text-body" title={filename}>{filename}</span>
+                <span
+                  className="truncate max-w-full sm:max-w-[280px] text-body"
+                  title={displayTitle && filename && displayTitle !== filename ? `${displayTitle} (${filename})` : (displayTitle || filename)}
+                >
+                  {displayTitle || filename}
+                </span>
               </>
             )}
           </div>

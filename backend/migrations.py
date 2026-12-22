@@ -127,6 +127,7 @@ def run_schema_migrations() -> None:
 
     # Ensure core & new tables exist (safe when tables already exist)
     db.create_all()
+    default_false_sql = 'FALSE' if engine.dialect.name == 'postgresql' else '0'
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -146,6 +147,20 @@ def run_schema_migrations() -> None:
                 conn.execute(text('ALTER TABLE meetings ADD COLUMN duration FLOAT'))
             if 'summary_type' not in existing_cols:
                 conn.execute(text("ALTER TABLE meetings ADD COLUMN summary_type VARCHAR(32) DEFAULT 'executive'"))
+            if 'title' not in existing_cols:
+                conn.execute(text('ALTER TABLE meetings ADD COLUMN title VARCHAR(150)'))
+            if 'is_pinned' not in existing_cols:
+                conn.execute(text(
+                    f'ALTER TABLE meetings ADD COLUMN is_pinned BOOLEAN NOT NULL DEFAULT {default_false_sql}'
+                ))
+            if 'is_favorite' not in existing_cols:
+                conn.execute(text(
+                    f'ALTER TABLE meetings ADD COLUMN is_favorite BOOLEAN NOT NULL DEFAULT {default_false_sql}'
+                ))
+            if 'is_archived' not in existing_cols:
+                conn.execute(text(
+                    f'ALTER TABLE meetings ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT {default_false_sql}'
+                ))
 
         if 'action_items' in existing_tables:
             ai_cols = {col['name'] for col in inspector.get_columns('action_items')}
@@ -168,6 +183,10 @@ def run_schema_migrations() -> None:
         conn.execute(text(
             'CREATE INDEX IF NOT EXISTS ix_summaries_meeting_type '
             'ON summaries (meeting_id, summary_type)'
+        ))
+        conn.execute(text(
+            'CREATE INDEX IF NOT EXISTS ix_meetings_archived_pinned_created '
+            'ON meetings (is_archived, is_pinned, created_at, id)'
         ))
 
     # Phase 1A backfill (for fresh legacy DBs)
@@ -258,6 +277,33 @@ def run_schema_migrations() -> None:
             db.session.execute(
                 text('INSERT INTO schema_migrations (version, applied_at) VALUES (:v, :ts)'),
                 {'v': migration_1b, 'ts': datetime.now(timezone.utc).isoformat()},
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
+    # Phase 7: normalize organization booleans for pre-existing rows
+    migration_7 = 'phase7_meeting_organization_v1'
+    applied_7 = db.session.execute(
+        text('SELECT 1 FROM schema_migrations WHERE version = :v'),
+        {'v': migration_7},
+    ).fetchone()
+
+    if not applied_7:
+        try:
+            db.session.execute(
+                db.update(Meeting).where(Meeting.is_pinned.is_(None)).values(is_pinned=False)
+            )
+            db.session.execute(
+                db.update(Meeting).where(Meeting.is_favorite.is_(None)).values(is_favorite=False)
+            )
+            db.session.execute(
+                db.update(Meeting).where(Meeting.is_archived.is_(None)).values(is_archived=False)
+            )
+            db.session.execute(
+                text('INSERT INTO schema_migrations (version, applied_at) VALUES (:v, :ts)'),
+                {'v': migration_7, 'ts': datetime.now(timezone.utc).isoformat()},
             )
             db.session.commit()
         except Exception:

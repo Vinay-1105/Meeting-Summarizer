@@ -37,6 +37,8 @@ from ai_service import (
 )
 from analytics_service import (
     ALLOWED_DEADLINE_FILTERS,
+    ALLOWED_MEETING_ARCHIVED_FILTERS,
+    ALLOWED_MEETING_BOOLEAN_FILTERS,
     ALLOWED_MEETING_DATE_RANGES,
     ALLOWED_MEETING_STATUS_FILTERS,
     ALLOWED_PRIORITY_FILTERS,
@@ -48,6 +50,7 @@ from analytics_service import (
     build_analytics_payload,
     classify_deadline,
     compute_task_metrics,
+    count_active_pending_action_items,
     get_app_timezone,
     list_paginated_meetings,
     parse_pagination_params,
@@ -90,6 +93,9 @@ GENERIC_UPLOAD_MIMETYPES = {'', 'application/octet-stream', 'binary/octet-stream
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB limit aligned with Groq Whisper API
 MAX_TRANSCRIPT_CHARS = 500_000
 MAX_SEARCH_QUERY_CHARS = 200
+MAX_MEETING_TITLE_CHARS = 150
+ALLOWED_MEETING_ORGANIZATION_FIELDS = {'title', 'is_pinned', 'is_favorite', 'is_archived'}
+ALLOWED_BULK_MEETING_ACTIONS = {'pin', 'unpin', 'favorite', 'unfavorite', 'archive', 'restore'}
 DEFAULT_CORS_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000']
 VALID_RANGE_HEADER_RE = re.compile(r'^bytes=(\d+-\d*|-\d+)(\s*,\s*(\d+-\d*|-\d+))*$')
 
@@ -1122,9 +1128,12 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
 
     @flask_app.route('/api/meetings', methods=['GET'])
     def list_meetings():
-        """Retrieve paginated lightweight meeting history metadata with search, filters, and task insights."""
+        """Retrieve paginated lightweight meeting history metadata with search, filters, and organization."""
         search_query = (request.args.get('q') or '').strip()
         status = (request.args.get('status') or 'all').strip().lower()
+        archived = (request.args.get('archived') or 'active').strip().lower()
+        favorite = (request.args.get('favorite') or 'all').strip().lower()
+        pinned = (request.args.get('pinned') or 'all').strip().lower()
         date_range = (request.args.get('date_range') or 'all').strip().lower()
         date_from = (request.args.get('date_from') or '').strip()
         date_to = (request.args.get('date_to') or '').strip()
@@ -1138,6 +1147,12 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                     "transcribing, transcribed, summarizing, completed, failed."
                 )
             }), 400
+        if archived not in ALLOWED_MEETING_ARCHIVED_FILTERS:
+            return jsonify({'error': f"Invalid archived filter '{archived}'. Allowed: active, archived, all."}), 400
+        if favorite not in ALLOWED_MEETING_BOOLEAN_FILTERS:
+            return jsonify({'error': f"Invalid favorite filter '{favorite}'. Allowed: all, true, false."}), 400
+        if pinned not in ALLOWED_MEETING_BOOLEAN_FILTERS:
+            return jsonify({'error': f"Invalid pinned filter '{pinned}'. Allowed: all, true, false."}), 400
         if date_range not in ALLOWED_MEETING_DATE_RANGES:
             return jsonify({
                 'error': (
@@ -1157,6 +1172,9 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
                 per_page=per_page,
                 search_query=search_query,
                 status=status,
+                archived=archived,
+                favorite=favorite,
+                pinned=pinned,
                 date_range=date_range,
                 date_from=date_from or None,
                 date_to=date_to or None,
@@ -1167,6 +1185,169 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         except SQLAlchemyError:
             flask_app.logger.error('Database error listing paginated meetings')
             return jsonify({'error': 'Failed to load meeting history.'}), 500
+
+    def _validate_meeting_title_value(raw_title) -> tuple[str | None, str | None]:
+        """Validate and normalize a custom meeting title."""
+        if not isinstance(raw_title, str):
+            return None, 'Meeting title must be a string.'
+        collapsed = re.sub(r'[\r\n\t]+', ' ', raw_title).strip()
+        if not collapsed:
+            return None, 'Meeting title cannot be blank.'
+        if len(collapsed) > MAX_MEETING_TITLE_CHARS:
+            return None, f'Meeting title cannot exceed {MAX_MEETING_TITLE_CHARS} characters.'
+        return collapsed, None
+
+    def _serialize_meeting_org_summary(meeting: Meeting) -> dict:
+        payload = meeting.to_dict(include_details=False)
+        payload['has_transcript'] = bool(meeting.transcript and meeting.transcript.strip())
+        payload['has_summary'] = bool(meeting.summary and meeting.summary.strip())
+        payload['task_insights'] = compute_task_metrics(
+            meeting.action_items,
+            meeting_created_at=meeting.created_at,
+        )
+        return payload
+
+    def _update_meeting_organization(raw_meeting_id: str, *, rename_only: bool = False):
+        meeting_id = _parse_positive_route_id(raw_meeting_id)
+        if meeting_id is None:
+            return jsonify({'error': 'A valid positive integer meeting_id is required.'}), 400
+
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        allowed_fields = {'title'} if rename_only else ALLOWED_MEETING_ORGANIZATION_FIELDS
+        unknown_fields = set(data.keys()) - allowed_fields
+        if unknown_fields:
+            return jsonify({
+                'error': f"Unsupported field(s): {', '.join(sorted(unknown_fields))}."
+            }), 400
+
+        meeting = db.session.execute(
+            db.select(Meeting)
+            .options(selectinload(Meeting.action_items))
+            .where(Meeting.id == meeting_id)
+        ).scalar_one_or_none()
+        if not meeting:
+            return jsonify({'error': 'Meeting not found.'}), 404
+
+        if 'title' in data:
+            normalized_title, title_err = _validate_meeting_title_value(data['title'])
+            if title_err:
+                return jsonify({'error': title_err}), 400
+            meeting.title = normalized_title
+
+        for bool_field in ('is_pinned', 'is_favorite', 'is_archived'):
+            if bool_field in data:
+                val = data[bool_field]
+                if not isinstance(val, bool):
+                    return jsonify({'error': f'{bool_field} must be a boolean.'}), 400
+                setattr(meeting, bool_field, val)
+
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            flask_app.logger.error('Database error updating meeting_id=%s organization', meeting_id)
+            return jsonify({'error': 'Failed to update meeting.'}), 500
+
+        flask_app.logger.info('Updated organization/title for meeting_id=%s', meeting_id)
+        return jsonify({
+            'message': 'Meeting updated successfully',
+            'meeting': _serialize_meeting_org_summary(meeting),
+            'total_pending_action_items': count_active_pending_action_items(),
+        }), 200
+
+    @flask_app.route('/api/meetings/<raw_meeting_id>', methods=['PATCH'])
+    def patch_meeting(raw_meeting_id: str):
+        """Update meeting title or organization flags (is_pinned, is_favorite, is_archived)."""
+        return _update_meeting_organization(raw_meeting_id, rename_only=False)
+
+    @flask_app.route('/api/meetings/<raw_meeting_id>/rename', methods=['PATCH'])
+    def rename_meeting(raw_meeting_id: str):
+        """Rename a meeting with a validated custom title while preserving its filename."""
+        return _update_meeting_organization(raw_meeting_id, rename_only=True)
+
+    @flask_app.route('/api/meetings/bulk', methods=['POST'])
+    def bulk_update_meetings():
+        """Atomically apply a bulk organization action across a validated list of meeting IDs."""
+        data, json_err = _parse_json_dict(allow_empty=False)
+        if json_err:
+            return jsonify({'error': json_err}), 400
+
+        raw_action = data.get('action')
+        if not isinstance(raw_action, str) or raw_action.strip().lower() not in ALLOWED_BULK_MEETING_ACTIONS:
+            return jsonify({
+                'error': (
+                    'Invalid bulk action. Allowed: pin, unpin, favorite, '
+                    'unfavorite, archive, restore.'
+                )
+            }), 400
+        action = raw_action.strip().lower()
+
+        raw_ids = data.get('meeting_ids')
+        if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+            return jsonify({'error': 'meeting_ids must be a non-empty list of positive integers.'}), 400
+        if len(raw_ids) > MAX_PAGE_SIZE:
+            return jsonify({'error': f'Cannot process more than {MAX_PAGE_SIZE} meetings in one batch.'}), 400
+
+        unique_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for entry in raw_ids:
+            if isinstance(entry, bool) or not isinstance(entry, int) or entry <= 0:
+                return jsonify({'error': 'All meeting_ids entries must be positive integers.'}), 400
+            if entry not in seen_ids:
+                seen_ids.add(entry)
+                unique_ids.append(entry)
+
+        meetings_list = db.session.execute(
+            db.select(Meeting)
+            .options(selectinload(Meeting.action_items))
+            .where(Meeting.id.in_(unique_ids))
+        ).scalars().all()
+
+        found_by_id = {m.id: m for m in meetings_list}
+        missing_ids = [mid for mid in unique_ids if mid not in found_by_id]
+        if missing_ids:
+            return jsonify({
+                'error': f"One or more meetings were not found: {', '.join(map(str, missing_ids))}.",
+                'missing_ids': missing_ids,
+            }), 404
+
+        for meeting in meetings_list:
+            if action == 'pin':
+                meeting.is_pinned = True
+            elif action == 'unpin':
+                meeting.is_pinned = False
+            elif action == 'favorite':
+                meeting.is_favorite = True
+            elif action == 'unfavorite':
+                meeting.is_favorite = False
+            elif action == 'archive':
+                meeting.is_archived = True
+            elif action == 'restore':
+                meeting.is_archived = False
+
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            flask_app.logger.error('Database error during bulk meeting action=%s', action)
+            return jsonify({'error': 'Failed to apply bulk meeting action.'}), 500
+
+        ordered_updated = [
+            _serialize_meeting_org_summary(found_by_id[mid])
+            for mid in unique_ids
+        ]
+        flask_app.logger.info('Applied bulk action=%s count=%s', action, len(ordered_updated))
+        return jsonify({
+            'message': f"Updated {len(ordered_updated)} meeting(s) ({action}).",
+            'action': action,
+            'updated_count': len(ordered_updated),
+            'meeting_ids': unique_ids,
+            'meetings': ordered_updated,
+            'total_pending_action_items': count_active_pending_action_items(),
+        }), 200
 
     @flask_app.route('/api/meetings/<raw_meeting_id>', methods=['GET'])
     def get_meeting(raw_meeting_id: str):
@@ -1584,7 +1765,7 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
         try:
             payload, email_body = generate_followup_email(
                 api_key=groq_api_key,
-                meeting_title=meeting.filename,
+                meeting_title=meeting.display_title,
                 summary_markdown=resolved['markdown'],
                 action_items=[item.to_dict() for item in meeting.action_items],
                 transcript_text=meeting.transcript,

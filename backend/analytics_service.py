@@ -17,6 +17,8 @@ _IST_FALLBACK = timezone(timedelta(hours=5, minutes=30), name='Asia/Kolkata')
 ALLOWED_STATUS_FILTERS = {'all', 'pending', 'completed'}
 ALLOWED_PRIORITY_FILTERS = {'all', 'low', 'medium', 'high'}
 ALLOWED_DEADLINE_FILTERS = {'all', 'overdue', 'due_today', 'upcoming'}
+ALLOWED_MEETING_ARCHIVED_FILTERS = {'active', 'archived', 'all'}
+ALLOWED_MEETING_BOOLEAN_FILTERS = {'all', 'true', 'false'}
 ALLOWED_MEETING_STATUS_FILTERS = {
     'all',
     'uploaded',
@@ -430,10 +432,31 @@ def _apply_meeting_list_filters(
     stmt,
     search_query: str = '',
     status: str = 'all',
+    archived: str = 'active',
+    favorite: str = 'all',
+    pinned: str = 'all',
     utc_start: datetime | None = None,
     utc_end: datetime | None = None,
 ):
-    """Apply consistent search, status, and date-window predicates to meeting queries."""
+    """Apply consistent search, status, organization, and date-window predicates to meeting queries."""
+    normalized_archived = (archived or 'active').strip().lower()
+    if normalized_archived == 'active':
+        stmt = stmt.where(Meeting.is_archived.is_(False))
+    elif normalized_archived == 'archived':
+        stmt = stmt.where(Meeting.is_archived.is_(True))
+
+    normalized_favorite = (favorite or 'all').strip().lower()
+    if normalized_favorite == 'true':
+        stmt = stmt.where(Meeting.is_favorite.is_(True))
+    elif normalized_favorite == 'false':
+        stmt = stmt.where(Meeting.is_favorite.is_(False))
+
+    normalized_pinned = (pinned or 'all').strip().lower()
+    if normalized_pinned == 'true':
+        stmt = stmt.where(Meeting.is_pinned.is_(True))
+    elif normalized_pinned == 'false':
+        stmt = stmt.where(Meeting.is_pinned.is_(False))
+
     normalized_status = (status or 'all').strip().lower()
     if normalized_status and normalized_status != 'all':
         stmt = stmt.where(func.lower(Meeting.status) == normalized_status)
@@ -449,6 +472,7 @@ def _apply_meeting_list_filters(
         pattern = f'%{escaped}%'
         stmt = stmt.where(
             Meeting.filename.ilike(pattern, escape='/')
+            | Meeting.title.ilike(pattern, escape='/')
             | Meeting.language.ilike(pattern, escape='/')
             | Meeting.summary_type.ilike(pattern, escape='/')
             | Meeting.status.ilike(pattern, escape='/')
@@ -463,11 +487,26 @@ def _apply_meeting_list_filters(
     return stmt
 
 
+def count_active_pending_action_items() -> int:
+    """Count pending action items belonging to active (non-archived) meetings."""
+    return int(
+        db.session.execute(
+            db.select(func.count(ActionItem.id))
+            .join(Meeting, ActionItem.meeting_id == Meeting.id)
+            .where(ActionItem.is_completed.is_(False), Meeting.is_archived.is_(False))
+        ).scalar_one()
+        or 0
+    )
+
+
 def list_paginated_meetings(
     page: int = 1,
     per_page: int = DEFAULT_MEETINGS_PER_PAGE,
     search_query: str = '',
     status: str = 'all',
+    archived: str = 'active',
+    favorite: str = 'all',
+    pinned: str = 'all',
     date_range: str = 'all',
     date_from: str | None = None,
     date_to: str | None = None,
@@ -475,9 +514,9 @@ def list_paginated_meetings(
     tz_name: str | None = None,
 ) -> dict:
     """
-    Fetch paginated lightweight meeting metadata across the entire database with
-    optional server-side search, status filter, and timezone-aware date range filter,
-    using a single batch action-item query to avoid N+1 database round-trips.
+    Fetch paginated lightweight meeting metadata across the database with
+    server-side search, status, organization (pinned/favorite/archived), and
+    timezone-aware date range filtering, keeping pinned meetings first across pages.
     """
     ref = reference_date or get_app_today(tz_name=tz_name)
     normalized_status = (status or 'all').strip().lower()
@@ -486,6 +525,16 @@ def list_paginated_meetings(
             "Invalid status filter. Allowed: all, uploaded, transcribing, "
             "transcribed, summarizing, completed, failed."
         )
+    normalized_archived = (archived or 'active').strip().lower()
+    if normalized_archived not in ALLOWED_MEETING_ARCHIVED_FILTERS:
+        raise ValueError("Invalid archived filter. Allowed: active, archived, all.")
+    normalized_favorite = (favorite or 'all').strip().lower()
+    if normalized_favorite not in ALLOWED_MEETING_BOOLEAN_FILTERS:
+        raise ValueError("Invalid favorite filter. Allowed: all, true, false.")
+    normalized_pinned = (pinned or 'all').strip().lower()
+    if normalized_pinned not in ALLOWED_MEETING_BOOLEAN_FILTERS:
+        raise ValueError("Invalid pinned filter. Allowed: all, true, false.")
+
     trimmed_q = (search_query or '').strip()
     normalized_range = (date_range or 'all').strip().lower()
     utc_start, utc_end, resolved_from, resolved_to = resolve_meeting_date_window(
@@ -496,27 +545,63 @@ def list_paginated_meetings(
         tz_name=tz_name,
     )
 
-    total_unfiltered = int(db.session.execute(db.select(func.count(Meeting.id))).scalar_one() or 0)
+    active_total = int(
+        db.session.execute(
+            db.select(func.count(Meeting.id)).where(Meeting.is_archived.is_(False))
+        ).scalar_one()
+        or 0
+    )
+    archived_total = int(
+        db.session.execute(
+            db.select(func.count(Meeting.id)).where(Meeting.is_archived.is_(True))
+        ).scalar_one()
+        or 0
+    )
+    favorites_total = int(
+        db.session.execute(
+            db.select(func.count(Meeting.id)).where(
+                Meeting.is_archived.is_(False), Meeting.is_favorite.is_(True)
+            )
+        ).scalar_one()
+        or 0
+    )
+    pinned_total = int(
+        db.session.execute(
+            db.select(func.count(Meeting.id)).where(
+                Meeting.is_archived.is_(False), Meeting.is_pinned.is_(True)
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    if normalized_archived == 'archived':
+        total_unfiltered = archived_total
+    elif normalized_archived == 'all':
+        total_unfiltered = active_total + archived_total
+    else:
+        total_unfiltered = active_total
+
     count_stmt = _apply_meeting_list_filters(
         db.select(func.count(Meeting.id)),
         search_query=trimmed_q,
         status=normalized_status,
+        archived=normalized_archived,
+        favorite=normalized_favorite,
+        pinned=normalized_pinned,
         utc_start=utc_start,
         utc_end=utc_end,
     )
     total = int(db.session.execute(count_stmt).scalar_one() or 0)
     pages = max(1, (total + per_page - 1) // per_page) if total > 0 else 0
 
-    total_pending_action_items = int(
-        db.session.execute(
-            db.select(func.count(ActionItem.id)).where(ActionItem.is_completed.is_(False))
-        ).scalar_one()
-        or 0
-    )
+    total_pending_action_items = count_active_pending_action_items()
 
     filters_meta = {
         'q': trimmed_q,
         'status': normalized_status,
+        'archived': normalized_archived,
+        'favorite': normalized_favorite,
+        'pinned': normalized_pinned,
         'date_range': normalized_range,
         'date_from': resolved_from.isoformat() if resolved_from else None,
         'date_to': resolved_to.isoformat() if resolved_to else None,
@@ -527,6 +612,10 @@ def list_paginated_meetings(
             'items': [],
             'total': total,
             'total_unfiltered': total_unfiltered,
+            'active_total': active_total,
+            'archived_total': archived_total,
+            'favorites_total': favorites_total,
+            'pinned_total': pinned_total,
             'page': page,
             'per_page': per_page,
             'pages': pages,
@@ -547,10 +636,14 @@ def list_paginated_meetings(
         db.select(
             Meeting.id,
             Meeting.filename,
+            Meeting.title,
             Meeting.file_path,
             Meeting.summary_type,
             Meeting.language,
             Meeting.duration,
+            Meeting.is_pinned,
+            Meeting.is_favorite,
+            Meeting.is_archived,
             Meeting.status,
             Meeting.created_at,
             has_transcript_col,
@@ -558,9 +651,12 @@ def list_paginated_meetings(
         ),
         search_query=trimmed_q,
         status=normalized_status,
+        archived=normalized_archived,
+        favorite=normalized_favorite,
+        pinned=normalized_pinned,
         utc_start=utc_start,
         utc_end=utc_end,
-    ).order_by(Meeting.created_at.desc(), Meeting.id.desc()).offset((page - 1) * per_page).limit(per_page)
+    ).order_by(Meeting.is_pinned.desc(), Meeting.created_at.desc(), Meeting.id.desc()).offset((page - 1) * per_page).limit(per_page)
     rows = db.session.execute(stmt).all()
     meeting_ids = [row.id for row in rows]
 
@@ -585,12 +681,18 @@ def list_paginated_meetings(
 
     items_payload = []
     for row in rows:
+        custom_title = (row.title or '').strip() or None
         items_payload.append({
             'id': row.id,
             'filename': row.filename,
+            'title': custom_title,
+            'display_title': custom_title or row.filename,
             'summary_type': row.summary_type or 'executive',
             'language': row.language,
             'duration': row.duration,
+            'is_pinned': bool(row.is_pinned),
+            'is_favorite': bool(row.is_favorite),
+            'is_archived': bool(row.is_archived),
             'has_audio': _file_exists_safe(row.file_path),
             'has_transcript': bool(row.has_transcript),
             'has_summary': bool(row.has_summary),
@@ -608,6 +710,10 @@ def list_paginated_meetings(
         'items': items_payload,
         'total': total,
         'total_unfiltered': total_unfiltered,
+        'active_total': active_total,
+        'archived_total': archived_total,
+        'favorites_total': favorites_total,
+        'pinned_total': pinned_total,
         'page': page,
         'per_page': per_page,
         'pages': pages,
@@ -624,8 +730,8 @@ def build_analytics_payload(
     tz_name: str | None = None,
 ) -> dict:
     """
-    Compute platform-wide meeting and action-item analytics via SQL aggregations
-    without loading transcript or summary text blobs into memory.
+    Compute platform-wide active meeting and action-item analytics via SQL aggregations
+    (excluding archived meetings) without loading transcript or summary text blobs into memory.
     """
     ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
 
@@ -633,10 +739,20 @@ def build_analytics_payload(
         db.select(
             Meeting.id,
             Meeting.filename,
+            Meeting.title,
             Meeting.status,
             Meeting.created_at,
-        ).order_by(Meeting.created_at.desc(), Meeting.id.desc())
+        )
+        .where(Meeting.is_archived.is_(False))
+        .order_by(Meeting.created_at.desc(), Meeting.id.desc())
     ).all()
+
+    archived_meetings_count = int(
+        db.session.execute(
+            db.select(func.count(Meeting.id)).where(Meeting.is_archived.is_(True))
+        ).scalar_one()
+        or 0
+    )
 
     total_meetings = len(meeting_rows)
     meeting_created_map = {row.id: row.created_at for row in meeting_rows}
@@ -652,7 +768,7 @@ def build_analytics_payload(
                 if row.status == 'completed':
                     activity_counts[date_key]['completed_meetings'] += 1
 
-    # SQL aggregation: global and per-meeting task totals & completions
+    # SQL aggregation: global and per-meeting task totals & completions for active meetings
     per_meeting_agg_rows = db.session.execute(
         db.select(
             ActionItem.meeting_id,
@@ -661,14 +777,17 @@ def build_analytics_payload(
                 func.sum(case((ActionItem.is_completed.is_(True), 1), else_=0)),
                 0,
             ).label('completed'),
-        ).group_by(ActionItem.meeting_id)
+        )
+        .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        .where(Meeting.is_archived.is_(False))
+        .group_by(ActionItem.meeting_id)
     ).all()
     counts_by_meeting = {
         row.meeting_id: (int(row.total or 0), int(row.completed or 0))
         for row in per_meeting_agg_rows
     }
 
-        # SQL aggregation: priority distribution
+    # SQL aggregation: priority distribution for active meetings
     normalized_priority = func.lower(
         func.coalesce(ActionItem.priority, 'medium')
     )
@@ -676,7 +795,10 @@ def build_analytics_payload(
         db.select(
             normalized_priority.label('norm_priority'),
             func.count(ActionItem.id).label('cnt'),
-        ).group_by(normalized_priority)
+        )
+        .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        .where(Meeting.is_archived.is_(False))
+        .group_by(normalized_priority)
     ).all()
 
     priority_counts = {'high': 0, 'medium': 0, 'low': 0}
@@ -686,13 +808,15 @@ def build_analytics_payload(
             p = 'medium'
         priority_counts[p] += int(row.cnt or 0)
 
-    # Fetch only pending deadlines to compute overdue status accurately in Asia/Kolkata
+    # Fetch only pending deadlines from active meetings to compute overdue status accurately in Asia/Kolkata
     pending_deadline_rows = db.session.execute(
         db.select(
             ActionItem.meeting_id,
             ActionItem.deadline,
             ActionItem.created_at,
-        ).where(ActionItem.is_completed.is_(False))
+        )
+        .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        .where(ActionItem.is_completed.is_(False), Meeting.is_archived.is_(False))
     ).all()
 
     overdue_by_meeting: dict[int, int] = defaultdict(int)
@@ -725,7 +849,7 @@ def build_analytics_payload(
 
         per_meeting_insights.append({
             'meeting_id': row.id,
-            'meeting_title': row.filename,
+            'meeting_title': (row.title or '').strip() or row.filename,
             'status': row.status,
             'created_at': _to_utc_iso(row.created_at),
             'total': m_total,
@@ -750,6 +874,7 @@ def build_analytics_payload(
 
     return {
         'timezone': (tz_name or os.getenv('APP_TIMEZONE') or DEFAULT_APP_TIMEZONE).strip() or DEFAULT_APP_TIMEZONE,
+        'archived_meetings': archived_meetings_count,
         'summary': {
             'total_meetings': total_meetings,
             'total_action_items': total_tasks,
@@ -781,6 +906,8 @@ def _apply_global_action_item_filters(
     search_query: str,
     meeting_id: int | None,
 ):
+    stmt = stmt.where(Meeting.is_archived.is_(False))
+
     if meeting_id is not None:
         stmt = stmt.where(ActionItem.meeting_id == meeting_id)
 
@@ -806,6 +933,7 @@ def _apply_global_action_item_filters(
         stmt = stmt.where(
             ActionItem.description.ilike(pattern, escape='/')
             | Meeting.filename.ilike(pattern, escape='/')
+            | Meeting.title.ilike(pattern, escape='/')
         )
 
     return stmt
@@ -825,20 +953,31 @@ def query_global_action_items(
     tz_name: str | None = None,
 ) -> dict:
     """
-    Query action items across all meetings with validated SQL filters, search,
-    Asia/Kolkata deadline classification, and pagination.
+    Query action items across all active (non-archived) meetings with validated SQL filters,
+    search, Asia/Kolkata deadline classification, and pagination.
     """
     ref = reference_date or get_app_today(now_utc=now_utc, tz_name=tz_name)
 
     all_assignees_raw = db.session.execute(
-        db.select(ActionItem.assignee).distinct()
+        db.select(ActionItem.assignee)
+        .join(Meeting, ActionItem.meeting_id == Meeting.id)
+        .where(Meeting.is_archived.is_(False))
+        .distinct()
     ).scalars().all()
     assignees = sorted(
         {(a or 'TBD').strip() or 'TBD' for a in all_assignees_raw},
         key=lambda val: (val.lower() == 'tbd', val.lower()),
     )
 
-    total_count = int(db.session.execute(db.select(func.count(ActionItem.id))).scalar_one() or 0)
+    total_count = int(
+        db.session.execute(
+            db.select(func.count(ActionItem.id))
+            .select_from(ActionItem)
+            .join(Meeting, ActionItem.meeting_id == Meeting.id)
+            .where(Meeting.is_archived.is_(False))
+        ).scalar_one()
+        or 0
+    )
 
     order_clauses = (
         ActionItem.is_completed.asc(),
@@ -859,7 +998,7 @@ def query_global_action_items(
         filtered_count = int(db.session.execute(count_stmt).scalar_one() or 0)
 
         data_stmt = (
-            db.select(ActionItem, Meeting.filename, Meeting.created_at)
+            db.select(ActionItem, Meeting.filename, Meeting.title, Meeting.created_at)
             .join(Meeting, ActionItem.meeting_id == Meeting.id)
         )
         data_stmt = _apply_global_action_item_filters(
@@ -910,7 +1049,7 @@ def query_global_action_items(
             row_map = {
                 row[0].id: row
                 for row in db.session.execute(
-                    db.select(ActionItem, Meeting.filename, Meeting.created_at)
+                    db.select(ActionItem, Meeting.filename, Meeting.title, Meeting.created_at)
                     .join(Meeting, ActionItem.meeting_id == Meeting.id)
                     .where(ActionItem.id.in_(page_ids))
                 ).all()
@@ -922,7 +1061,7 @@ def query_global_action_items(
     pages = max(1, (filtered_count + per_page - 1) // per_page) if filtered_count > 0 else 0
 
     items_payload: list[dict] = []
-    for item, meeting_title, meeting_created_at in rows:
+    for item, meeting_filename, meeting_custom_title, meeting_created_at in rows:
         anchor_date = _to_app_date(meeting_created_at or item.created_at, tz_name=tz_name)
         deadline_status = classify_deadline(
             item.deadline,
@@ -932,7 +1071,7 @@ def query_global_action_items(
             tz_name=tz_name,
         )
         item_dict = item.to_dict()
-        item_dict['meeting_title'] = meeting_title
+        item_dict['meeting_title'] = (meeting_custom_title or '').strip() or meeting_filename
         item_dict['meeting_created_at'] = _to_utc_iso(meeting_created_at)
         item_dict['deadline_status'] = deadline_status
         item_dict['is_overdue'] = deadline_status == 'overdue'

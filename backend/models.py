@@ -35,14 +35,24 @@ class Meeting(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     filename = db.Column(db.String(255), nullable=False)
+    title = db.Column(db.String(150), nullable=True)
     file_path = db.Column(db.String(512), nullable=False)
     transcript = db.Column(db.Text, nullable=True)
     summary = db.Column(db.Text, nullable=True)
     summary_type = db.Column(db.String(32), nullable=True, default='executive')
     language = db.Column(db.String(32), nullable=True)
     duration = db.Column(db.Float, nullable=True)
+    is_pinned = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    is_favorite = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    is_archived = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     created_at = db.Column(db.DateTime(timezone=True), default=utc_now)
     status = db.Column(db.String(50), default='uploaded')  # uploaded, transcribing, transcribed, summarizing, completed, failed
+
+    @property
+    def display_title(self) -> str:
+        """Return trimmed custom title if set, otherwise fall back to original filename."""
+        custom = (self.title or '').strip()
+        return custom or self.filename
 
     segments = db.relationship(
         'TranscriptSegment',
@@ -82,11 +92,16 @@ class Meeting(db.Model):
         payload = {
             'id': self.id,
             'filename': self.filename,
+            'title': self.title,
+            'display_title': self.display_title,
             'transcript': self.transcript,
             'summary': self.summary,
             'summary_type': self.summary_type or 'executive',
             'language': self.language,
             'duration': self.duration,
+            'is_pinned': bool(self.is_pinned),
+            'is_favorite': bool(self.is_favorite),
+            'is_archived': bool(self.is_archived),
             'has_audio': self._has_audio_file(),
             'status': self.status,
             'created_at': created_at_iso,

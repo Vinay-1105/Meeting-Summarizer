@@ -311,7 +311,7 @@ def generate_meeting_pdf(meeting, raw_summary_type: str | None = 'executive') ->
         rightMargin=0.65 * inch,
         topMargin=0.65 * inch,
         bottomMargin=0.65 * inch,
-        title=f"Meetwise - {meeting.filename}",
+        title=f"Meetwise - {meeting.display_title}",
     )
 
     base_styles = getSampleStyleSheet()
@@ -394,7 +394,7 @@ def generate_meeting_pdf(meeting, raw_summary_type: str | None = 'executive') ->
 
     story = [
         Paragraph(_safe_pdf_text('MEETWISE', bold_font), styles['brand']),
-        Paragraph(_safe_pdf_text(meeting.filename, bold_font), styles['title']),
+        Paragraph(_safe_pdf_text(meeting.display_title, bold_font), styles['title']),
         Paragraph(
             _safe_pdf_text(
                 f"Date: {format_meeting_date(meeting.created_at)}   |   Perspective: {resolved['summary_label']} Summary",
@@ -481,7 +481,7 @@ def generate_meeting_docx(meeting, raw_summary_type: str | None = 'executive') -
     brand_run.font.size = Pt(10)
     brand_run.font.color.rgb = RGBColor(0x4F, 0x46, 0xE5)
 
-    doc.add_heading(meeting.filename, level=0)
+    doc.add_heading(meeting.display_title, level=0)
 
     meta_para = doc.add_paragraph()
     meta_run = meta_para.add_run(

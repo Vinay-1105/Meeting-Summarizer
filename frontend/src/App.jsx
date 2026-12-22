@@ -20,13 +20,23 @@ import {
   RotateCcw,
   ArrowLeft,
   X,
-  History
+  History,
+  Pin,
+  Star,
+  Archive,
+  ArchiveRestore,
+  Pencil,
+  Check
 } from 'lucide-react';
 import { API_ENDPOINTS } from './config';
 import { apiDownload, apiRequest, LONG_REQUEST_TIMEOUT_MS, triggerBlobDownload } from './utils/api';
 import {
   DEFAULT_HISTORY_FILTERS,
+  MAX_MEETING_TITLE_LENGTH,
+  buildBulkMeetingsUrl,
+  buildMeetingRenameUrl,
   buildMeetingsListUrl,
+  getMeetingDisplayTitle,
 } from './utils/meetingFilters';
 import {
   getStoredThemePreference,
@@ -83,6 +93,16 @@ export default function App() {
     has_prev: false,
   });
   const [historyTotalUnfiltered, setHistoryTotalUnfiltered] = useState(null);
+  const [historyCounts, setHistoryCounts] = useState({
+    active: 0,
+    archived: 0,
+    favorites: 0,
+    pinned: 0,
+  });
+  const [isWorkspaceRenaming, setIsWorkspaceRenaming] = useState(false);
+  const [workspaceTitleDraft, setWorkspaceTitleDraft] = useState('');
+  const [workspaceRenameError, setWorkspaceRenameError] = useState(null);
+  const [isWorkspaceOrgSaving, setIsWorkspaceOrgSaving] = useState(false);
   const [totalPendingActionItems, setTotalPendingActionItems] = useState(0);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState(null);
@@ -133,6 +153,7 @@ export default function App() {
   const historyRequestIdRef = useRef(0);
   const detailRequestIdRef = useRef(0);
   const globalItemsRequestIdRef = useRef(0);
+  const orgMutationInFlightRef = useRef(false);
   const historyAbortRef = useRef(null);
   const detailAbortRef = useRef(null);
   const analyticsAbortRef = useRef(null);
@@ -221,6 +242,12 @@ export default function App() {
         setHistoryTotalUnfiltered(
           typeof data?.total_unfiltered === 'number' ? data.total_unfiltered : total
         );
+        setHistoryCounts({
+          active: typeof data?.active_total === 'number' ? data.active_total : total,
+          archived: typeof data?.archived_total === 'number' ? data.archived_total : 0,
+          favorites: typeof data?.favorites_total === 'number' ? data.favorites_total : 0,
+          pinned: typeof data?.pinned_total === 'number' ? data.pinned_total : 0,
+        });
         setTotalPendingActionItems(
           typeof data?.total_pending_action_items === 'number'
             ? data.total_pending_action_items
@@ -849,6 +876,8 @@ export default function App() {
     setEmailError(null);
     setIsEmailModalOpen(false);
     setShowSummarySuccess(false);
+    setIsWorkspaceRenaming(false);
+    setWorkspaceRenameError(null);
     if (targetTab) {
       setStep(hasSummary ? 3 : 2);
       setActiveTab(targetTab);
@@ -913,6 +942,8 @@ export default function App() {
     setStep(1);
     setActiveTab('summary');
     setShowSummarySuccess(false);
+    setIsWorkspaceRenaming(false);
+    setWorkspaceRenameError(null);
   }, []);
 
   useEffect(() => {
@@ -962,6 +993,157 @@ export default function App() {
     setHistoryPage(1);
   }, []);
 
+  const handleUpdateMeetingOrg = useCallback(async (meetingId, updates) => {
+    if (!meetingId || orgMutationInFlightRef.current) return null;
+    orgMutationInFlightRef.current = true;
+    setIsWorkspaceOrgSaving(true);
+    setErrorMessage(null);
+    try {
+      const data = await apiRequest(API_ENDPOINTS.meetingById(meetingId), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      if (!isMountedRef.current) return data?.meeting;
+      const updated = data?.meeting;
+      if (updated) {
+        setMeetings((prev) => prev.map((m) => (m.id === meetingId ? { ...m, ...updated } : m)));
+        setActiveMeeting((prev) => (prev && prev.id === meetingId ? { ...prev, ...updated } : prev));
+      }
+      if (typeof data?.total_pending_action_items === 'number') {
+        setTotalPendingActionItems(data.total_pending_action_items);
+      }
+      fetchMeetings(historyPage, historyFilters);
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
+      return updated;
+    } catch (err) {
+      if (isMountedRef.current && !err?.isAborted) {
+        setErrorMessage(err.message || 'Failed to update meeting.');
+      }
+      throw err;
+    } finally {
+      orgMutationInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsWorkspaceOrgSaving(false);
+      }
+    }
+  }, [historyPage, historyFilters, fetchMeetings, activeView, fetchAnalytics, fetchGlobalActionItems, globalFilters, globalPage]);
+
+  const handleRenameMeeting = useCallback(async (meetingId, rawTitle) => {
+    if (!meetingId) return null;
+    const trimmed = typeof rawTitle === 'string' ? rawTitle.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    if (!trimmed) {
+      throw new Error('Meeting title cannot be blank.');
+    }
+    if (trimmed.length > MAX_MEETING_TITLE_LENGTH) {
+      throw new Error(`Meeting title cannot exceed ${MAX_MEETING_TITLE_LENGTH} characters.`);
+    }
+    if (orgMutationInFlightRef.current) return null;
+    orgMutationInFlightRef.current = true;
+    setIsWorkspaceOrgSaving(true);
+    setErrorMessage(null);
+    try {
+      const data = await apiRequest(buildMeetingRenameUrl(API_ENDPOINTS.meetings, meetingId), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      if (!isMountedRef.current) return data?.meeting;
+      const updated = data?.meeting;
+      if (updated) {
+        setMeetings((prev) => prev.map((m) => (m.id === meetingId ? { ...m, ...updated } : m)));
+        setActiveMeeting((prev) => (prev && prev.id === meetingId ? { ...prev, ...updated } : prev));
+      }
+      fetchMeetings(historyPage, historyFilters);
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
+      return updated;
+    } catch (err) {
+      if (isMountedRef.current && !err?.isAborted) {
+        setErrorMessage(err.message || 'Failed to rename meeting.');
+      }
+      throw err;
+    } finally {
+      orgMutationInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsWorkspaceOrgSaving(false);
+      }
+    }
+  }, [historyPage, historyFilters, fetchMeetings, activeView, fetchAnalytics, fetchGlobalActionItems, globalFilters, globalPage]);
+
+  const handleBulkMeetingAction = useCallback(async (meetingIds, action) => {
+    if (!Array.isArray(meetingIds) || meetingIds.length === 0 || orgMutationInFlightRef.current) return null;
+    orgMutationInFlightRef.current = true;
+    setIsWorkspaceOrgSaving(true);
+    setErrorMessage(null);
+    try {
+      const data = await apiRequest(buildBulkMeetingsUrl(API_ENDPOINTS.meetings), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ meeting_ids: meetingIds, action }),
+      });
+      if (!isMountedRef.current) return data;
+      const updatedList = Array.isArray(data?.meetings) ? data.meetings : [];
+      const updatedById = new Map(updatedList.map((m) => [m.id, m]));
+      if (updatedById.size > 0) {
+        setMeetings((prev) =>
+          prev.map((m) => (updatedById.has(m.id) ? { ...m, ...updatedById.get(m.id) } : m))
+        );
+        setActiveMeeting((prev) =>
+          prev && updatedById.has(prev.id) ? { ...prev, ...updatedById.get(prev.id) } : prev
+        );
+      }
+      if (typeof data?.total_pending_action_items === 'number') {
+        setTotalPendingActionItems(data.total_pending_action_items);
+      }
+      fetchMeetings(historyPage, historyFilters);
+      if (activeView === 'analytics') fetchAnalytics();
+      if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
+      return data;
+    } catch (err) {
+      if (isMountedRef.current && !err?.isAborted) {
+        setErrorMessage(err.message || 'Failed to apply bulk meeting action.');
+      }
+      throw err;
+    } finally {
+      orgMutationInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsWorkspaceOrgSaving(false);
+      }
+    }
+  }, [historyPage, historyFilters, fetchMeetings, activeView, fetchAnalytics, fetchGlobalActionItems, globalFilters, globalPage]);
+
+  const handleStartWorkspaceRename = () => {
+    if (!activeMeeting) return;
+    setWorkspaceTitleDraft(getMeetingDisplayTitle(activeMeeting));
+    setWorkspaceRenameError(null);
+    setIsWorkspaceRenaming(true);
+  };
+
+  const handleSaveWorkspaceRename = async (e) => {
+    e?.preventDefault?.();
+    if (!activeMeeting) return;
+    const trimmed = workspaceTitleDraft.replace(/[\r\n\t]+/g, ' ').trim();
+    if (!trimmed) {
+      setWorkspaceRenameError('Title cannot be blank.');
+      return;
+    }
+    if (trimmed.length > MAX_MEETING_TITLE_LENGTH) {
+      setWorkspaceRenameError(`Title cannot exceed ${MAX_MEETING_TITLE_LENGTH} characters.`);
+      return;
+    }
+    try {
+      await handleRenameMeeting(activeMeeting.id, trimmed);
+      setIsWorkspaceRenaming(false);
+      setWorkspaceRenameError(null);
+    } catch (err) {
+      setWorkspaceRenameError(err?.message || 'Failed to rename meeting.');
+    }
+  };
+
+  const activeDisplayTitle = activeMeeting ? getMeetingDisplayTitle(activeMeeting) : '';
+
   const handleChangeGlobalFilters = (nextFilters) => {
     setGlobalFilters(nextFilters);
     setGlobalPage(1);
@@ -992,7 +1174,7 @@ export default function App() {
         isMobileOpen={isMobileNavOpen}
         onOpenMobile={() => setIsMobileNavOpen(true)}
         onCloseMobile={() => setIsMobileNavOpen(false)}
-        historyCount={historyTotalUnfiltered ?? (historyPagination.total || meetings.length)}
+        historyCount={historyCounts.active || historyTotalUnfiltered || meetings.length}
         themeMode={themeMode}
         effectiveTheme={effectiveTheme}
         onChangeTheme={handleChangeTheme}
@@ -1002,11 +1184,15 @@ export default function App() {
           onSelectMeeting={handleSelectHistoryMeeting}
           activeMeetingId={activeMeeting?.id}
           onDeleteMeeting={handleDeleteMeeting}
+          onUpdateMeetingOrg={handleUpdateMeetingOrg}
+          onRenameMeeting={handleRenameMeeting}
+          onBulkAction={handleBulkMeetingAction}
           onRefresh={() => fetchMeetings(historyPage, historyFilters)}
           isLoading={isHistoryLoading}
           error={historyError}
           pagination={historyPagination}
           totalUnfiltered={historyTotalUnfiltered}
+          libraryCounts={historyCounts}
           filters={historyFilters}
           onChangeFilters={handleChangeHistoryFilters}
           onResetFilters={handleResetHistoryFilters}
@@ -1021,11 +1207,11 @@ export default function App() {
         <header className="hidden lg:flex h-14 px-6 xl:px-8 border-b border-line-subtle bg-canvas items-center justify-between gap-4">
           <div className="flex items-center space-x-2 text-xs min-w-0">
             <span className="font-medium text-secondary flex-shrink-0">{viewTitles[activeView] || 'Workspace'}</span>
-            {activeView === 'workspace' && activeMeeting?.filename && (
+            {activeView === 'workspace' && activeMeeting && (
               <>
                 <span className="text-muted flex-shrink-0">/</span>
-                <span className="font-medium text-ink truncate max-w-lg" title={activeMeeting.filename}>
-                  {activeMeeting.filename}
+                <span className="font-medium text-ink truncate max-w-lg" title={activeDisplayTitle}>
+                  {activeDisplayTitle}
                 </span>
               </>
             )}
@@ -1274,12 +1460,133 @@ export default function App() {
               {/* Results Tabbed Interface */}
               {activeMeeting?.transcript && !isTranscribing && (
                 <div className="space-y-5">
+                  {activeMeeting.is_archived && (
+                    <div className="px-4 py-2.5 rounded-xl bg-surface border border-line text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-secondary">
+                        This meeting is <strong className="text-ink">archived</strong> and excluded from active counts and analytics.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isWorkspaceOrgSaving}
+                        onClick={() => handleUpdateMeetingOrg(activeMeeting.id, { is_archived: false })}
+                        className="px-3 py-1 rounded-lg bg-elevated hover:bg-subtle border border-line text-ink font-medium inline-flex items-center space-x-1.5 disabled:opacity-50"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5 text-accent" />
+                        <span>Restore to Active Library</span>
+                      </button>
+                    </div>
+                  )}
+
                   {/* Meeting Header & Task Insights Strip */}
-                  <div className="pb-4 border-b border-line-subtle flex flex-col md:flex-row md:items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <h1 className="text-lg sm:text-xl font-semibold text-ink tracking-tight break-words">
-                        {activeMeeting.filename}
-                      </h1>
+                  <div className="pb-4 border-b border-line-subtle flex flex-col md:flex-row md:items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      {isWorkspaceRenaming ? (
+                        <form onSubmit={handleSaveWorkspaceRename} className="space-y-1.5 max-w-xl">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              autoFocus
+                              maxLength={MAX_MEETING_TITLE_LENGTH}
+                              aria-label="Edit meeting title"
+                              value={workspaceTitleDraft}
+                              onChange={(e) => {
+                                setWorkspaceTitleDraft(e.target.value);
+                                if (workspaceRenameError) setWorkspaceRenameError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  setIsWorkspaceRenaming(false);
+                                  setWorkspaceRenameError(null);
+                                }
+                              }}
+                              className="flex-1 min-w-0 h-9 bg-input border border-accent rounded-lg px-3 text-sm font-medium text-ink focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={isWorkspaceOrgSaving}
+                              aria-label="Save meeting title"
+                              className="h-9 px-3 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold inline-flex items-center space-x-1 disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Save</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsWorkspaceRenaming(false);
+                                setWorkspaceRenameError(null);
+                              }}
+                              aria-label="Cancel rename"
+                              className="h-9 px-2.5 rounded-lg bg-surface hover:bg-elevated border border-line text-secondary hover:text-ink text-xs"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                          {workspaceRenameError && (
+                            <p role="alert" className="text-xs text-status-danger">{workspaceRenameError}</p>
+                          )}
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <h1 className="text-lg sm:text-xl font-semibold text-ink tracking-tight break-words">
+                            {activeDisplayTitle}
+                          </h1>
+                          <div className="inline-flex items-center space-x-1 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleStartWorkspaceRename}
+                              aria-label="Rename meeting"
+                              title="Rename meeting"
+                              className="p-1.5 rounded-lg text-secondary hover:text-ink hover:bg-elevated border border-transparent hover:border-line transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWorkspaceOrgSaving}
+                              onClick={() => handleUpdateMeetingOrg(activeMeeting.id, { is_pinned: !activeMeeting.is_pinned })}
+                              aria-label={activeMeeting.is_pinned ? 'Unpin meeting' : 'Pin meeting'}
+                              title={activeMeeting.is_pinned ? 'Unpin meeting' : 'Pin meeting'}
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                activeMeeting.is_pinned
+                                  ? 'bg-elevated border-accent/40 text-accent'
+                                  : 'border-transparent text-secondary hover:text-ink hover:bg-elevated hover:border-line'
+                              }`}
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWorkspaceOrgSaving}
+                              onClick={() => handleUpdateMeetingOrg(activeMeeting.id, { is_favorite: !activeMeeting.is_favorite })}
+                              aria-label={activeMeeting.is_favorite ? 'Remove from favourites' : 'Add to favourites'}
+                              title={activeMeeting.is_favorite ? 'Remove from favourites' : 'Add to favourites'}
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                activeMeeting.is_favorite
+                                  ? 'bg-elevated border-status-warning/40 text-status-warning'
+                                  : 'border-transparent text-secondary hover:text-ink hover:bg-elevated hover:border-line'
+                              }`}
+                            >
+                              <Star className={`w-3.5 h-3.5 ${activeMeeting.is_favorite ? 'fill-current' : ''}`} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isWorkspaceOrgSaving}
+                              onClick={() => handleUpdateMeetingOrg(activeMeeting.id, { is_archived: !activeMeeting.is_archived })}
+                              aria-label={activeMeeting.is_archived ? 'Restore meeting' : 'Archive meeting'}
+                              title={activeMeeting.is_archived ? 'Restore meeting' : 'Archive meeting'}
+                              className="p-1.5 rounded-lg border border-transparent text-secondary hover:text-ink hover:bg-elevated hover:border-line transition-colors"
+                            >
+                              {activeMeeting.is_archived ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {activeMeeting.title && activeMeeting.title !== activeMeeting.filename && (
+                        <p className="text-[11px] text-secondary truncate" title={activeMeeting.filename}>
+                          Source file: {activeMeeting.filename}
+                        </p>
+                      )}
                     </div>
 
                     {activeMeeting?.task_insights && (activeMeeting.task_insights.total > 0 || activeMeeting.summary) && (
@@ -1471,6 +1778,7 @@ export default function App() {
                       audioMissing={activeMeeting.has_audio === false && !isMeetingLoading}
                       isLoading={isMeetingLoading}
                       filename={activeMeeting.filename}
+                      displayTitle={activeDisplayTitle}
                       onSummarize={() => handleSummarize(selectedSummaryType)}
                       isSummarizing={isSummarizing}
                     />
@@ -1484,7 +1792,8 @@ export default function App() {
 
       <FollowUpEmailModal
         isOpen={isEmailModalOpen && Boolean(activeMeeting)}
-        meetingTitle={activeMeeting?.filename}
+        meetingTitle={activeDisplayTitle}
+        downloadFilename={activeMeeting?.filename}
         summaryType={
           emailDraftsByMeeting[activeMeeting?.id]?.summaryType || selectedSummaryType
         }

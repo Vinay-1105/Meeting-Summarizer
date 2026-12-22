@@ -2209,6 +2209,277 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/meetings?date_range=today&date_from=2026-12-23').status_code, 400)
         self.assertEqual(self.client.get(f"/api/meetings?q={'a' * 201}").status_code, 400)
 
+    def test_phase7_legacy_migration_and_postgresql_query_compatibility(self):
+        import sqlite3
+        from sqlalchemy.dialects import postgresql
+
+        legacy_db_path = Path(self.temp_dir.name) / 'legacy_pre_phase7.db'
+        conn = sqlite3.connect(str(legacy_db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE meetings (
+                    id INTEGER PRIMARY KEY,
+                    filename VARCHAR(255) NOT NULL,
+                    file_path VARCHAR(512) NOT NULL,
+                    transcript TEXT,
+                    summary TEXT,
+                    summary_type VARCHAR(32) DEFAULT 'executive',
+                    language VARCHAR(32),
+                    duration FLOAT,
+                    created_at DATETIME,
+                    status VARCHAR(50)
+                );
+                CREATE TABLE transcript_segments (
+                    id INTEGER PRIMARY KEY,
+                    meeting_id INTEGER NOT NULL,
+                    segment_order INTEGER NOT NULL,
+                    start_time FLOAT NOT NULL,
+                    end_time FLOAT NOT NULL,
+                    text TEXT NOT NULL
+                );
+                CREATE TABLE summaries (
+                    id INTEGER PRIMARY KEY,
+                    meeting_id INTEGER NOT NULL,
+                    summary_type VARCHAR(32) NOT NULL,
+                    content_markdown TEXT NOT NULL,
+                    structured_json TEXT,
+                    model_name VARCHAR(120),
+                    created_at DATETIME,
+                    updated_at DATETIME
+                );
+                CREATE TABLE action_items (
+                    id INTEGER PRIMARY KEY,
+                    meeting_id INTEGER NOT NULL,
+                    item_order INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    is_completed BOOLEAN NOT NULL DEFAULT 0,
+                    created_at DATETIME,
+                    updated_at DATETIME,
+                    assignee VARCHAR(120) NOT NULL DEFAULT 'TBD',
+                    priority VARCHAR(20) NOT NULL DEFAULT 'medium',
+                    deadline VARCHAR(120) NOT NULL DEFAULT 'TBD'
+                );
+                CREATE TABLE schema_migrations (
+                    version VARCHAR(64) PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
+                INSERT INTO meetings (id, filename, file_path, status, created_at)
+                VALUES (10, 'Legacy_Sync.wav', 'legacy_sync.wav', 'completed', '2026-10-01 09:00:00');
+                INSERT INTO schema_migrations (version, applied_at)
+                VALUES
+                    ('phase1a_backfill_action_items_v1', '2026-10-01T09:00:00Z'),
+                    ('phase1b_backfill_summaries_and_task_meta_v1', '2026-10-01T09:00:00Z');
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrated_app = backend_app.create_app({
+            'TESTING': True,
+            'SQLALCHEMY_DATABASE_URI': f"sqlite:///{legacy_db_path.as_posix()}",
+            'UPLOAD_FOLDER': self.upload_dir,
+            'RATE_LIMIT_ENABLED': False,
+        })
+
+        with migrated_app.app_context():
+            # Running twice proves strict idempotency
+            backend_app.migrations_mod.run_schema_migrations() if hasattr(backend_app, 'migrations_mod') else backend_app.run_schema_migrations()
+            m = db.session.get(Meeting, 10)
+            self.assertIsNotNone(m)
+            self.assertIsNone(m.title)
+            self.assertEqual(m.display_title, 'Legacy_Sync.wav')
+            self.assertFalse(m.is_pinned)
+            self.assertFalse(m.is_favorite)
+            self.assertFalse(m.is_archived)
+
+            # Verify PostgreSQL dialect compilation for organization filters and pinned ordering
+            stmt = analytics_service._apply_meeting_list_filters(
+                db.select(Meeting.id),
+                search_query='Legacy',
+                archived='active',
+                favorite='false',
+                pinned='false',
+            ).order_by(Meeting.is_pinned.desc(), Meeting.created_at.desc(), Meeting.id.desc())
+            compiled_pg = str(stmt.compile(dialect=postgresql.dialect()))
+            self.assertIn('is_archived', compiled_pg)
+            self.assertIn('is_pinned DESC', compiled_pg)
+
+            db.session.remove()
+            db.engine.dispose()
+
+    def test_phase7_pin_favorite_archive_restore_rename_and_pagination(self):
+        import ai_service
+
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.return_value = SimpleNamespace(
+            text='Discussed milestone plan and owners.',
+            segments=[SimpleNamespace(start=0.0, end=2.5, text='Discussed milestone plan and owners.')],
+            language='en',
+            duration=2.5,
+        )
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=_make_summary_json(
+                            overview='Milestone plan finalized.',
+                            action_items=[{
+                                'description': 'Publish release checklist',
+                                'assignee': 'Alex',
+                                'priority': 'high',
+                                'deadline': '2099-12-31',
+                            }],
+                        )
+                    )
+                )
+            ]
+        )
+
+        # Upload 3 meetings across different timestamps (oldest = id_a, middle = id_b, newest = id_c)
+        r_a = self._upload_sample('alpha_raw.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ')
+        r_b = self._upload_sample('beta_raw.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ')
+        r_c = self._upload_sample('gamma_raw.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ')
+        id_a = r_a.get_json()['meeting_id']
+        id_b = r_b.get_json()['meeting_id']
+        id_c = r_c.get_json()['meeting_id']
+
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.assertEqual(self.client.post('/api/transcribe', json={'meeting_id': id_a}).status_code, 200)
+            self.assertEqual(self.client.post('/api/summarize', json={'meeting_id': id_a, 'summary_type': 'executive'}).status_code, 200)
+
+        with self.flask_app.app_context():
+            db.session.get(Meeting, id_a).created_at = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+            db.session.get(Meeting, id_b).created_at = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+            db.session.get(Meeting, id_c).created_at = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+            original_path_a = db.session.get(Meeting, id_a).file_path
+            db.session.commit()
+
+        # 1. Rename validation & preservation of filename/file_path/download filenames
+        self.assertEqual(self.client.patch(f'/api/meetings/{id_a}/rename', json={'title': '   '}).status_code, 400)
+        self.assertEqual(self.client.patch(f'/api/meetings/{id_a}/rename', json={'title': 'X' * 151}).status_code, 400)
+        self.assertEqual(self.client.patch(f'/api/meetings/{id_a}/rename', json={'title': 123}).status_code, 400)
+        self.assertEqual(self.client.patch('/api/meetings/99999/rename', json={'title': 'Ok'}).status_code, 404)
+        self.assertEqual(self.client.patch('/api/meetings/0', json={'is_pinned': True}).status_code, 400)
+        self.assertEqual(self.client.patch(f'/api/meetings/{id_a}', json={'is_pinned': 'yes'}).status_code, 400)
+        self.assertEqual(self.client.patch(f'/api/meetings/{id_a}', json={'unknown': True}).status_code, 400)
+
+        rename_res = self.client.patch(f'/api/meetings/{id_a}/rename', json={'title': '  Q1 Launch Readiness  '})
+        self.assertEqual(rename_res.status_code, 200)
+        renamed_meeting = rename_res.get_json()['meeting']
+        self.assertEqual(renamed_meeting['title'], 'Q1 Launch Readiness')
+        self.assertEqual(renamed_meeting['display_title'], 'Q1 Launch Readiness')
+        self.assertEqual(renamed_meeting['filename'], 'alpha_raw.wav')
+        with self.flask_app.app_context():
+            self.assertEqual(db.session.get(Meeting, id_a).file_path, original_path_a)
+
+        # Search by custom title finds renamed meeting globally
+        title_search = self.client.get('/api/meetings?q=Launch+Readiness').get_json()
+        self.assertEqual([m['id'] for m in title_search['items']], [id_a])
+
+        # PDF export preserves original filename in Content-Disposition
+        pdf_res = self.client.get(f'/api/meetings/{id_a}/export/pdf?summary_type=executive')
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertIn('alpha_raw_executive_summary.pdf', pdf_res.headers.get('Content-Disposition', ''))
+
+        # 2. Pin oldest meeting + Favorite independently; pinned moves to page 1 even with per_page=2
+        pin_res = self.client.patch(f'/api/meetings/{id_a}', json={'is_pinned': True})
+        self.assertEqual(pin_res.status_code, 200)
+        fav_res = self.client.patch(f'/api/meetings/{id_b}', json={'is_favorite': True})
+        self.assertEqual(fav_res.status_code, 200)
+
+        p1 = self.client.get('/api/meetings?page=1&per_page=2').get_json()
+        self.assertEqual([m['id'] for m in p1['items']], [id_a, id_c])  # id_a pinned first, then id_c (newest unpinned)
+        p2 = self.client.get('/api/meetings?page=2&per_page=2').get_json()
+        self.assertEqual([m['id'] for m in p2['items']], [id_b])
+        self.assertEqual(p1['pinned_total'], 1)
+        self.assertEqual(p1['favorites_total'], 1)
+
+        fav_only = self.client.get('/api/meetings?favorite=true').get_json()
+        self.assertEqual([m['id'] for m in fav_only['items']], [id_b])
+        pin_only = self.client.get('/api/meetings?pinned=true').get_json()
+        self.assertEqual([m['id'] for m in pin_only['items']], [id_a])
+
+        # 3. Archive hides from active list, analytics, and active action items while preserving data
+        arch_res = self.client.patch(f'/api/meetings/{id_a}', json={'is_archived': True})
+        self.assertEqual(arch_res.status_code, 200)
+        self.assertEqual(arch_res.get_json()['total_pending_action_items'], 0)
+
+        active_list = self.client.get('/api/meetings').get_json()
+        self.assertEqual([m['id'] for m in active_list['items']], [id_c, id_b])
+        self.assertEqual(active_list['archived_total'], 1)
+
+        archived_list = self.client.get('/api/meetings?archived=archived').get_json()
+        self.assertEqual([m['id'] for m in archived_list['items']], [id_a])
+
+        analytics_while_archived = self.client.get('/api/analytics').get_json()
+        self.assertEqual(analytics_while_archived['summary']['total_meetings'], 2)
+        self.assertEqual(analytics_while_archived['archived_meetings'], 1)
+        self.assertEqual(analytics_while_archived['summary']['total_action_items'], 0)
+
+        global_tasks_archived = self.client.get('/api/action-items').get_json()
+        self.assertEqual(global_tasks_archived['total_count'], 0)
+
+        # Archived meeting still retains audio, transcript, summary, action items & exports
+        detail_archived = self.client.get(f'/api/meetings/{id_a}').get_json()
+        self.assertTrue(detail_archived['is_archived'])
+        self.assertTrue(detail_archived['has_audio'])
+        self.assertEqual(len(detail_archived['action_items']), 1)
+        self.assertEqual(self.client.get(f'/api/meetings/{id_a}/audio').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/meetings/{id_a}/export/csv').status_code, 200)
+
+        # 4. Restore returns meeting and its analytics/action items back to active views
+        restore_res = self.client.patch(f'/api/meetings/{id_a}', json={'is_archived': False})
+        self.assertEqual(restore_res.status_code, 200)
+        self.assertEqual(restore_res.get_json()['total_pending_action_items'], 1)
+        analytics_restored = self.client.get('/api/analytics').get_json()
+        self.assertEqual(analytics_restored['summary']['total_meetings'], 3)
+        self.assertEqual(analytics_restored['summary']['total_action_items'], 1)
+
+        # Invalid filter validation
+        self.assertEqual(self.client.get('/api/meetings?archived=bogus').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?favorite=bogus').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?pinned=bogus').status_code, 400)
+
+    def test_phase7_bulk_organization_and_atomicity(self):
+        id_1 = self._upload_sample('bulk_1.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ').get_json()['meeting_id']
+        id_2 = self._upload_sample('bulk_2.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ').get_json()['meeting_id']
+
+        # Validation errors
+        self.assertEqual(self.client.post('/api/meetings/bulk', json={'meeting_ids': [], 'action': 'pin'}).status_code, 400)
+        self.assertEqual(self.client.post('/api/meetings/bulk', json={'meeting_ids': [True], 'action': 'pin'}).status_code, 400)
+        self.assertEqual(self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1], 'action': 'delete'}).status_code, 400)
+
+        # Atomic 404 when batch includes a nonexistent ID (must not partially mutate id_1)
+        missing_batch = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1, 99999], 'action': 'pin'})
+        self.assertEqual(missing_batch.status_code, 404)
+        self.assertFalse(self.client.get(f'/api/meetings/{id_1}').get_json()['is_pinned'])
+
+        # Pin, Favorite, Archive, Restore across batch
+        res_pin = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1, id_2], 'action': 'pin'})
+        self.assertEqual(res_pin.status_code, 200)
+        self.assertEqual(res_pin.get_json()['updated_count'], 2)
+
+        res_fav = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1, id_2], 'action': 'favorite'})
+        self.assertEqual(res_fav.status_code, 200)
+
+        res_arch = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1, id_2], 'action': 'archive'})
+        self.assertEqual(res_arch.status_code, 200)
+        self.assertEqual(self.client.get('/api/meetings').get_json()['total'], 0)
+        self.assertEqual(self.client.get('/api/meetings?archived=archived').get_json()['total'], 2)
+
+        res_restore = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1, id_2], 'action': 'restore'})
+        self.assertEqual(res_restore.status_code, 200)
+        self.assertEqual(self.client.get('/api/meetings').get_json()['total'], 2)
+
+        res_unfav = self.client.post('/api/meetings/bulk', json={'meeting_ids': [id_1], 'action': 'unfavorite'})
+        self.assertEqual(res_unfav.status_code, 200)
+        self.assertFalse(self.client.get(f'/api/meetings/{id_1}').get_json()['is_favorite'])
+        self.assertTrue(self.client.get(f'/api/meetings/{id_2}').get_json()['is_favorite'])
+
 
 if __name__ == '__main__':
     unittest.main()

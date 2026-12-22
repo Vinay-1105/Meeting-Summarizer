@@ -1,9 +1,14 @@
+export const MAX_MEETING_TITLE_LENGTH = 150;
+
 export const DEFAULT_HISTORY_FILTERS = Object.freeze({
   q: '',
   status: 'all',
   date_range: 'all',
   date_from: '',
   date_to: '',
+  archived: 'active',
+  favorite: 'all',
+  pinned: 'all',
 });
 
 export const MEETING_STATUS_OPTIONS = Object.freeze([
@@ -25,7 +30,44 @@ export const MEETING_DATE_RANGE_OPTIONS = Object.freeze([
   { value: 'custom', label: 'Custom range' },
 ]);
 
+export function getMeetingDisplayTitle(meeting) {
+  if (!meeting) return 'Untitled Meeting';
+  const custom = typeof meeting.title === 'string' ? meeting.title.trim() : '';
+  if (custom) return custom;
+  const derived = typeof meeting.display_title === 'string' ? meeting.display_title.trim() : '';
+  if (derived) return derived;
+  return meeting.filename || 'Untitled Meeting';
+}
+
+export function getLibraryViewKey(filters = {}) {
+  if (filters?.archived === 'archived') return 'archived';
+  if (filters?.favorite === 'true') return 'favorites';
+  if (filters?.pinned === 'true') return 'pinned';
+  return 'active';
+}
+
 export function hasActiveHistoryFilters(filters = {}) {
+  const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
+  const status = filters?.status || 'all';
+  const dateRange = filters?.date_range || 'all';
+  const dateFrom = filters?.date_from || '';
+  const dateTo = filters?.date_to || '';
+  const archived = filters?.archived || 'active';
+  const favorite = filters?.favorite || 'all';
+  const pinned = filters?.pinned || 'all';
+  return (
+    Boolean(q) ||
+    status !== 'all' ||
+    dateRange !== 'all' ||
+    Boolean(dateFrom) ||
+    Boolean(dateTo) ||
+    archived !== 'active' ||
+    favorite !== 'all' ||
+    pinned !== 'all'
+  );
+}
+
+export function hasActiveSearchOrFieldFilters(filters = {}) {
   const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
   const status = filters?.status || 'all';
   const dateRange = filters?.date_range || 'all';
@@ -44,6 +86,9 @@ export function buildMeetingsListUrl(
     date_range = 'all',
     date_from = '',
     date_to = '',
+    archived = 'active',
+    favorite = 'all',
+    pinned = 'all',
   } = {}
 ) {
   const query = new URLSearchParams();
@@ -61,6 +106,15 @@ export function buildMeetingsListUrl(
   if (status && status !== 'all') {
     query.set('status', status);
   }
+  if (archived && archived !== 'active') {
+    query.set('archived', archived);
+  }
+  if (favorite && favorite !== 'all') {
+    query.set('favorite', favorite);
+  }
+  if (pinned && pinned !== 'all') {
+    query.set('pinned', pinned);
+  }
 
   const trimmedFrom = typeof date_from === 'string' ? date_from.trim() : '';
   const trimmedTo = typeof date_to === 'string' ? date_to.trim() : '';
@@ -73,4 +127,12 @@ export function buildMeetingsListUrl(
 
   const qs = query.toString();
   return qs ? `${baseUrl}?${qs}` : baseUrl;
+}
+
+export function buildBulkMeetingsUrl(baseMeetingsUrl) {
+  return `${baseMeetingsUrl}/bulk`;
+}
+
+export function buildMeetingRenameUrl(baseMeetingsUrl, meetingId) {
+  return `${baseMeetingsUrl}/${meetingId}/rename`;
 }
