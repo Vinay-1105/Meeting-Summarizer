@@ -25,6 +25,10 @@ import {
 import { API_ENDPOINTS } from './config';
 import { apiDownload, apiRequest, LONG_REQUEST_TIMEOUT_MS, triggerBlobDownload } from './utils/api';
 import {
+  DEFAULT_HISTORY_FILTERS,
+  buildMeetingsListUrl,
+} from './utils/meetingFilters';
+import {
   getStoredThemePreference,
   saveThemePreference,
   getSystemPrefersDark,
@@ -68,6 +72,7 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [selectedSummaryType, setSelectedSummaryType] = useState('executive');
+  const [historyFilters, setHistoryFilters] = useState(() => ({ ...DEFAULT_HISTORY_FILTERS }));
   const [historyPage, setHistoryPage] = useState(1);
   const [historyPagination, setHistoryPagination] = useState({
     page: 1,
@@ -77,6 +82,7 @@ export default function App() {
     has_next: false,
     has_prev: false,
   });
+  const [historyTotalUnfiltered, setHistoryTotalUnfiltered] = useState(null);
   const [totalPendingActionItems, setTotalPendingActionItems] = useState(0);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState(null);
@@ -124,6 +130,7 @@ export default function App() {
 
   const isMountedRef = useRef(true);
   const historySearchInputRef = useRef(null);
+  const historyRequestIdRef = useRef(0);
   const detailRequestIdRef = useRef(0);
   const globalItemsRequestIdRef = useRef(0);
   const historyAbortRef = useRef(null);
@@ -159,19 +166,26 @@ export default function App() {
     };
   }, []);
 
-  // Fetch paginated meeting metadata from backend SQLite
-  const fetchMeetings = useCallback(async (pageToLoad = historyPage) => {
+  // Fetch paginated meeting metadata from backend SQLite/PostgreSQL with server-side search & filters
+  const fetchMeetings = useCallback(async (pageToLoad = historyPage, filtersToApply = historyFilters) => {
     historyAbortRef.current?.abort();
     const controller = new AbortController();
     historyAbortRef.current = controller;
 
+    const reqId = ++historyRequestIdRef.current;
     setIsHistoryLoading(true);
     setHistoryError(null);
     try {
-      const data = await apiRequest(API_ENDPOINTS.meetingsList({ page: pageToLoad }), {
+      const url = buildMeetingsListUrl(API_ENDPOINTS.meetings, {
+        page: pageToLoad,
+        ...filtersToApply,
+      });
+      const data = await apiRequest(url, {
         signal: controller.signal,
       });
-      if (!isMountedRef.current || controller.signal.aborted) return;
+      if (!isMountedRef.current || controller.signal.aborted || reqId !== historyRequestIdRef.current) {
+        return;
+      }
 
       if (Array.isArray(data)) {
         setMeetings(data);
@@ -183,20 +197,30 @@ export default function App() {
           has_next: false,
           has_prev: false,
         });
+        setHistoryTotalUnfiltered(data.length);
         setTotalPendingActionItems(
           data.reduce((sum, m) => sum + (m.task_insights?.pending || 0), 0)
         );
       } else {
         const items = Array.isArray(data?.items) ? data.items : [];
+        const total = data?.total ?? items.length;
+        const pages = data?.pages ?? (items.length > 0 ? 1 : 0);
+        if (pages > 0 && pageToLoad > pages) {
+          setHistoryPage(pages);
+          return;
+        }
         setMeetings(items);
         setHistoryPagination({
           page: data?.page ?? pageToLoad,
           per_page: data?.per_page ?? 20,
-          total: data?.total ?? items.length,
-          pages: data?.pages ?? (items.length > 0 ? 1 : 0),
+          total,
+          pages,
           has_next: Boolean(data?.has_next),
           has_prev: Boolean(data?.has_prev),
         });
+        setHistoryTotalUnfiltered(
+          typeof data?.total_unfiltered === 'number' ? data.total_unfiltered : total
+        );
         setTotalPendingActionItems(
           typeof data?.total_pending_action_items === 'number'
             ? data.total_pending_action_items
@@ -204,20 +228,20 @@ export default function App() {
         );
       }
     } catch (err) {
-      if (!isMountedRef.current || err?.isAborted) return;
+      if (!isMountedRef.current || err?.isAborted || reqId !== historyRequestIdRef.current) return;
       const msg = err.message || 'Failed to load meeting history.';
       setHistoryError(msg);
       setErrorMessage(msg);
     } finally {
-      if (isMountedRef.current && historyAbortRef.current === controller) {
+      if (isMountedRef.current && reqId === historyRequestIdRef.current) {
         setIsHistoryLoading(false);
       }
     }
-  }, [historyPage]);
+  }, [historyPage, historyFilters]);
 
   useEffect(() => {
-    fetchMeetings(historyPage);
-  }, [historyPage, fetchMeetings]);
+    fetchMeetings(historyPage, historyFilters);
+  }, [historyPage, historyFilters, fetchMeetings]);
 
   const fetchAnalytics = useCallback(async () => {
     analyticsAbortRef.current?.abort();
@@ -403,9 +427,11 @@ export default function App() {
     setActiveTab('transcript');
 
     // Prepend new meeting to history sidebar page 1 immediately
+    setHistoryFilters({ ...DEFAULT_HISTORY_FILTERS });
     setHistoryPage(1);
     setMeetings((prev) => [newMeeting, ...prev.filter((m) => m.id !== newMeeting.id)]);
     setHistoryPagination((prev) => ({ ...prev, total: (prev.total || 0) + 1 }));
+    setHistoryTotalUnfiltered((prev) => (typeof prev === 'number' ? prev + 1 : null));
 
     await handleTranscribe(newMeeting.id, newMeeting);
   };
@@ -926,6 +952,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [handleReset, isEmailModalOpen, isSidebarCollapsed]);
 
+  const handleChangeHistoryFilters = useCallback((nextFilters) => {
+    setHistoryFilters(nextFilters);
+    setHistoryPage(1);
+  }, []);
+
+  const handleResetHistoryFilters = useCallback(() => {
+    setHistoryFilters({ ...DEFAULT_HISTORY_FILTERS });
+    setHistoryPage(1);
+  }, []);
+
   const handleChangeGlobalFilters = (nextFilters) => {
     setGlobalFilters(nextFilters);
     setGlobalPage(1);
@@ -956,7 +992,7 @@ export default function App() {
         isMobileOpen={isMobileNavOpen}
         onOpenMobile={() => setIsMobileNavOpen(true)}
         onCloseMobile={() => setIsMobileNavOpen(false)}
-        historyCount={historyPagination.total || meetings.length}
+        historyCount={historyTotalUnfiltered ?? (historyPagination.total || meetings.length)}
         themeMode={themeMode}
         effectiveTheme={effectiveTheme}
         onChangeTheme={handleChangeTheme}
@@ -966,10 +1002,14 @@ export default function App() {
           onSelectMeeting={handleSelectHistoryMeeting}
           activeMeetingId={activeMeeting?.id}
           onDeleteMeeting={handleDeleteMeeting}
-          onRefresh={() => fetchMeetings(historyPage)}
+          onRefresh={() => fetchMeetings(historyPage, historyFilters)}
           isLoading={isHistoryLoading}
           error={historyError}
           pagination={historyPagination}
+          totalUnfiltered={historyTotalUnfiltered}
+          filters={historyFilters}
+          onChangeFilters={handleChangeHistoryFilters}
+          onResetFilters={handleResetHistoryFilters}
           onPageChange={(nextPage) => setHistoryPage(nextPage)}
           recentlyOpenedIds={recentlyOpenedIds}
           searchInputRef={historySearchInputRef}

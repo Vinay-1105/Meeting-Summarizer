@@ -37,6 +37,8 @@ from ai_service import (
 )
 from analytics_service import (
     ALLOWED_DEADLINE_FILTERS,
+    ALLOWED_MEETING_DATE_RANGES,
+    ALLOWED_MEETING_STATUS_FILTERS,
     ALLOWED_PRIORITY_FILTERS,
     ALLOWED_STATUS_FILTERS,
     DEFAULT_ACTION_ITEMS_PER_PAGE,
@@ -1120,19 +1122,48 @@ def _register_routes(flask_app: Flask, app_limiter: Limiter) -> None:
 
     @flask_app.route('/api/meetings', methods=['GET'])
     def list_meetings():
-        """Retrieve paginated lightweight meeting history metadata with task insights."""
+        """Retrieve paginated lightweight meeting history metadata with search, filters, and task insights."""
+        search_query = (request.args.get('q') or '').strip()
+        status = (request.args.get('status') or 'all').strip().lower()
+        date_range = (request.args.get('date_range') or 'all').strip().lower()
+        date_from = (request.args.get('date_from') or '').strip()
+        date_to = (request.args.get('date_to') or '').strip()
+
+        if len(search_query) > MAX_SEARCH_QUERY_CHARS:
+            return jsonify({'error': f'Search query cannot exceed {MAX_SEARCH_QUERY_CHARS} characters.'}), 400
+        if status not in ALLOWED_MEETING_STATUS_FILTERS:
+            return jsonify({
+                'error': (
+                    f"Invalid status filter '{status}'. Allowed: all, uploaded, "
+                    "transcribing, transcribed, summarizing, completed, failed."
+                )
+            }), 400
+        if date_range not in ALLOWED_MEETING_DATE_RANGES:
+            return jsonify({
+                'error': (
+                    f"Invalid date_range filter '{date_range}'. Allowed: all, today, yesterday, "
+                    "last_7_days, this_week, last_30_days, this_month, last_month, custom."
+                )
+            }), 400
+
         try:
             page, per_page = parse_pagination_params(
                 request.args,
                 default_per_page=DEFAULT_MEETINGS_PER_PAGE,
                 max_per_page=MAX_PAGE_SIZE,
             )
+            payload = list_paginated_meetings(
+                page=page,
+                per_page=per_page,
+                search_query=search_query,
+                status=status,
+                date_range=date_range,
+                date_from=date_from or None,
+                date_to=date_to or None,
+            )
+            return jsonify(payload), 200
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
-
-        try:
-            payload = list_paginated_meetings(page=page, per_page=per_page)
-            return jsonify(payload), 200
         except SQLAlchemyError:
             flask_app.logger.error('Database error listing paginated meetings')
             return jsonify({'error': 'Failed to load meeting history.'}), 500

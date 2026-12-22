@@ -132,22 +132,22 @@ export default function TranscriptViewer({
   );
 
   return (
-    <div className="bg-surface rounded-xl p-5 sm:p-6 border border-line flex flex-col space-y-4">
+    <div className="w-full max-w-4xl mx-auto min-w-0 bg-surface rounded-xl p-4 sm:p-6 border border-line flex flex-col space-y-5">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-line-subtle">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center space-x-2">
             <FileText className="w-4 h-4 text-accent flex-shrink-0" />
             <h3 className="text-base font-semibold text-ink">Full Audio Transcript</h3>
           </div>
-          <div className="flex flex-wrap items-center gap-x-2 text-xs text-secondary mt-1 tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-secondary mt-1 tabular-nums min-w-0">
             <span>{wordCount.toLocaleString()} words</span>
             <span>·</span>
             <span>~{estimatedReadTime} min read</span>
             {filename && (
               <>
                 <span>·</span>
-                <span className="truncate max-w-[220px] text-body">{filename}</span>
+                <span className="truncate max-w-full sm:max-w-[280px] text-body" title={filename}>{filename}</span>
               </>
             )}
           </div>
@@ -296,10 +296,13 @@ export default function TranscriptViewer({
       )}
 
       {/* Transcript Body */}
-      <div className="overflow-y-auto max-h-[460px] pr-1.5 text-sm text-body" style={{ scrollbarGutter: 'stable' }}>
+      <div
+        className="w-full rounded-xl bg-canvas/50 border border-line-subtle p-4 sm:p-5 overflow-y-auto max-h-[480px] text-sm text-body"
+        style={{ scrollbarGutter: 'stable' }}
+      >
         {activeTab === 'full' ? (
           transcript ? (
-            <p className="whitespace-pre-wrap max-w-3xl leading-7 selection:bg-accent/25">
+            <p className="w-full text-left whitespace-pre-wrap break-words leading-7 selection:bg-accent/25">
               {transcript}
             </p>
           ) : (
@@ -308,7 +311,7 @@ export default function TranscriptViewer({
             </p>
           )
         ) : (
-          <div className="divide-y divide-line-subtle border-y border-line-subtle">
+          <div className="divide-y divide-line-subtle">
             {filteredSegments.map((seg, idx) => {
               const isPlayingSegment =
                 currentTime !== null &&
@@ -318,7 +321,7 @@ export default function TranscriptViewer({
               return (
                 <div
                   key={seg.id || idx}
-                  className={`py-2.5 px-2 transition-colors flex items-start space-x-3 text-xs sm:text-sm ${
+                  className={`py-2.5 px-2 transition-colors flex items-start gap-3 min-w-0 text-xs sm:text-sm ${
                     isPlayingSegment
                       ? 'bg-accent/10'
                       : 'hover:bg-elevated/40'
@@ -339,7 +342,7 @@ export default function TranscriptViewer({
                       {formatTimestamp(seg.start)}
                     </span>
                   )}
-                  <span className="text-ink flex-1 leading-6 max-w-3xl">
+                  <span className="text-ink text-left flex-1 min-w-0 leading-6 break-words">
                     {highlightTranscriptMatch(seg.text, searchQuery.trim())}
                   </span>
                 </div>

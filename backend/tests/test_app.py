@@ -1866,6 +1866,7 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(ctx_bad_400.exception.status_code, 502)
 
     def test_exports_use_meetwise_branding_and_no_stale_branding(self):
+        import base64
         import re
         import zlib
         import ai_service
@@ -1911,11 +1912,14 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         self.assertEqual(pdf_res.status_code, 200)
         pdf_bytes = pdf_res.data
         decompressed_streams = []
-        for stream_body in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', pdf_bytes, re.S):
+        for stream_body in re.findall(rb'stream\r?\n(.*?)endstream', pdf_bytes, re.S):
+            raw_payload = stream_body.strip()
+            if raw_payload.endswith(b'~>'):
+                raw_payload = base64.a85decode(raw_payload, adobe=True)
             try:
-                decompressed_streams.append(zlib.decompress(stream_body).decode('latin-1', errors='ignore'))
+                decompressed_streams.append(zlib.decompress(raw_payload).decode('latin-1', errors='ignore'))
             except Exception:
-                decompressed_streams.append(stream_body.decode('latin-1', errors='ignore'))
+                decompressed_streams.append(raw_payload.decode('latin-1', errors='ignore'))
         full_pdf_text = pdf_bytes.decode('latin-1', errors='ignore') + '\n' + '\n'.join(decompressed_streams)
         self.assertIn('MEETWISE', full_pdf_text)
         self.assertIn('Meetwise - brand_check.wav', full_pdf_text)
@@ -2033,6 +2037,177 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
         activity_by_day = {row['date']: row['count'] for row in analytics['meeting_activity']}
         self.assertEqual(activity_by_day.get('2026-12-22'), 1)
         self.assertEqual(activity_by_day.get('2026-12-23'), 1)
+
+    def test_meetings_global_search_across_pages_and_case_insensitivity(self):
+        with self.flask_app.app_context():
+            # Oldest record would fall on page 3 when per_page=2
+            m_old = Meeting(
+                filename='Q4_Roadmap_Sync.wav',
+                file_path=os.path.join(self.upload_dir, 'q4.wav'),
+                summary_type='executive',
+                language='en',
+                status='completed',
+                transcript='Quarterly planning transcript.',
+                summary='## Executive Summary\n- Plan approved.',
+                created_at=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            )
+            m_es = Meeting(
+                filename='Madrid_Partner_Call.mp3',
+                file_path=os.path.join(self.upload_dir, 'madrid.mp3'),
+                summary_type='business',
+                language='es',
+                status='completed',
+                transcript='Partner review.',
+                summary='## Business Summary\n- Closed.',
+                created_at=datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc),
+            )
+            m_tech = Meeting(
+                filename='Weekly_Architecture.m4a',
+                file_path=os.path.join(self.upload_dir, 'arch.m4a'),
+                summary_type='executive',
+                language='en',
+                status='completed',
+                transcript='DB indexing details.',
+                summary='## Executive Summary\n- Indexed.',
+                created_at=datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc),
+            )
+            m_wildcard = Meeting(
+                filename='Sprint_50%_Review.wav',
+                file_path=os.path.join(self.upload_dir, 'wild.wav'),
+                summary_type='executive',
+                language='en',
+                status='transcribed',
+                transcript='Velocity check.',
+                created_at=datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc),
+            )
+            m_latest = Meeting(
+                filename='Daily_Standup.wav',
+                file_path=os.path.join(self.upload_dir, 'daily.wav'),
+                summary_type='executive',
+                language='en',
+                status='uploaded',
+                created_at=datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc),
+            )
+            db.session.add_all([m_old, m_es, m_tech, m_wildcard, m_latest])
+            db.session.flush()
+            db.session.add(
+                MeetingSummary(
+                    meeting_id=m_tech.id,
+                    summary_type='technical',
+                    content_markdown='## Technical Summary\n- Query latency reduced.',
+                    model_name='openai/gpt-oss-120b',
+                )
+            )
+            db.session.commit()
+
+        # Page 3 item found globally on page 1, case-insensitive
+        res_q = self.client.get('/api/meetings?q=q4_roadmap&page=1&per_page=2')
+        self.assertEqual(res_q.status_code, 200)
+        q_data = res_q.get_json()
+        self.assertEqual(q_data['total'], 1)
+        self.assertEqual(q_data['total_unfiltered'], 5)
+        self.assertEqual(q_data['pages'], 1)
+        self.assertEqual(q_data['items'][0]['filename'], 'Q4_Roadmap_Sync.wav')
+
+        # Searches language metadata and generated multi-perspective summary metadata
+        es_data = self.client.get('/api/meetings?q=ES').get_json()
+        self.assertEqual([m['filename'] for m in es_data['items']], ['Madrid_Partner_Call.mp3'])
+
+        tech_data = self.client.get('/api/meetings?q=technical').get_json()
+        self.assertEqual([m['filename'] for m in tech_data['items']], ['Weekly_Architecture.m4a'])
+
+        # Literal SQL wildcard '%' must only match the filename containing '%'
+        wild_data = self.client.get('/api/meetings?q=50%25').get_json()
+        self.assertEqual([m['filename'] for m in wild_data['items']], ['Sprint_50%_Review.wav'])
+
+    def test_meetings_status_date_range_filters_pagination_and_validation(self):
+        with self.flask_app.app_context():
+            m_ist_dec22 = Meeting(
+                filename='IST_Dec22_Late.wav',
+                file_path=os.path.join(self.upload_dir, 'dec22.wav'),
+                status='completed',
+                summary='## Executive Summary\n- Done.',
+                created_at=datetime(2026, 12, 22, 18, 25, 0, tzinfo=timezone.utc),  # 23:55 IST Dec 22
+            )
+            m_ist_dec23_a = Meeting(
+                filename='IST_Dec23_Alpha.wav',
+                file_path=os.path.join(self.upload_dir, 'dec23a.wav'),
+                status='completed',
+                summary='## Executive Summary\n- Alpha.',
+                created_at=datetime(2026, 12, 22, 18, 35, 0, tzinfo=timezone.utc),  # 00:05 IST Dec 23
+            )
+            m_ist_dec23_b = Meeting(
+                filename='IST_Dec23_Beta.wav',
+                file_path=os.path.join(self.upload_dir, 'dec23b.wav'),
+                status='completed',
+                summary='## Executive Summary\n- Beta.',
+                created_at=datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc),   # 15:30 IST Dec 23
+            )
+            m_failed = Meeting(
+                filename='IST_Dec23_Failed.wav',
+                file_path=os.path.join(self.upload_dir, 'dec23f.wav'),
+                status='failed',
+                created_at=datetime(2026, 12, 23, 11, 0, 0, tzinfo=timezone.utc),
+            )
+            db.session.add_all([m_ist_dec22, m_ist_dec23_a, m_ist_dec23_b, m_failed])
+            db.session.flush()
+            db.session.add(
+                ActionItem(
+                    meeting_id=m_ist_dec22.id,
+                    item_order=0,
+                    description='Global badge stays accurate',
+                    assignee='Mira',
+                    priority='medium',
+                    deadline='TBD',
+                    is_completed=False,
+                )
+            )
+            db.session.commit()
+
+        # Date range uses Asia/Kolkata boundaries cleanly
+        dec22_res = self.client.get('/api/meetings?date_from=2026-12-22&date_to=2026-12-22').get_json()
+        self.assertEqual([m['filename'] for m in dec22_res['items']], ['IST_Dec22_Late.wav'])
+
+        # Combined status + search + date range + pagination
+        combined_p1 = self.client.get(
+            '/api/meetings?q=IST_Dec23&status=completed&date_from=2026-12-23&date_to=2026-12-23&page=1&per_page=1'
+        ).get_json()
+        self.assertEqual(combined_p1['total'], 2)
+        self.assertEqual(combined_p1['total_unfiltered'], 4)
+        self.assertEqual(combined_p1['pages'], 2)
+        self.assertTrue(combined_p1['has_next'])
+        self.assertFalse(combined_p1['has_prev'])
+        self.assertEqual(combined_p1['total_pending_action_items'], 1)
+        self.assertEqual(combined_p1['items'][0]['filename'], 'IST_Dec23_Beta.wav')
+
+        # Preset date_range evaluated in Asia/Kolkata
+        with patch.object(analytics_service, 'get_app_today', return_value=datetime(2026, 12, 23).date()):
+            today_failed = self.client.get('/api/meetings?date_range=today&status=failed').get_json()
+            self.assertEqual([m['filename'] for m in today_failed['items']], ['IST_Dec23_Failed.wav'])
+
+        # Empty match & out-of-range page handling
+        empty_res = self.client.get('/api/meetings?q=DoesNotExist').get_json()
+        self.assertEqual(empty_res['items'], [])
+        self.assertEqual(empty_res['total'], 0)
+        self.assertEqual(empty_res['pages'], 0)
+        self.assertFalse(empty_res['has_next'])
+        self.assertFalse(empty_res['has_prev'])
+
+        oob_res = self.client.get('/api/meetings?status=completed&page=9&per_page=2').get_json()
+        self.assertEqual(oob_res['items'], [])
+        self.assertEqual(oob_res['total'], 3)
+        self.assertEqual(oob_res['pages'], 2)
+        self.assertFalse(oob_res['has_next'])
+        self.assertTrue(oob_res['has_prev'])
+
+        # Invalid filter parameters return HTTP 400
+        self.assertEqual(self.client.get('/api/meetings?status=bogus').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?date_range=next_century').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?date_from=22-12-2026').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?date_to=2026-02-30').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?date_from=2026-12-25&date_to=2026-12-20').status_code, 400)
+        self.assertEqual(self.client.get('/api/meetings?date_range=today&date_from=2026-12-23').status_code, 400)
+        self.assertEqual(self.client.get(f"/api/meetings?q={'a' * 201}").status_code, 400)
 
 
 if __name__ == '__main__':

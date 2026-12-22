@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import current_app, has_app_context
 from sqlalchemy import case, func
 
-from models import ActionItem, Meeting, db
+from models import ActionItem, Meeting, MeetingSummary, db
 from storage_service import is_audio_reference_available
 
 DEFAULT_APP_TIMEZONE = 'Asia/Kolkata'
@@ -17,6 +17,27 @@ _IST_FALLBACK = timezone(timedelta(hours=5, minutes=30), name='Asia/Kolkata')
 ALLOWED_STATUS_FILTERS = {'all', 'pending', 'completed'}
 ALLOWED_PRIORITY_FILTERS = {'all', 'low', 'medium', 'high'}
 ALLOWED_DEADLINE_FILTERS = {'all', 'overdue', 'due_today', 'upcoming'}
+ALLOWED_MEETING_STATUS_FILTERS = {
+    'all',
+    'uploaded',
+    'transcribing',
+    'transcribed',
+    'summarizing',
+    'completed',
+    'failed',
+}
+ALLOWED_MEETING_DATE_RANGES = {
+    'all',
+    'today',
+    'yesterday',
+    'last_7_days',
+    'this_week',
+    'last_30_days',
+    'this_month',
+    'last_month',
+    'custom',
+}
+ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 DEFAULT_MEETINGS_PER_PAGE = 20
 DEFAULT_ACTION_ITEMS_PER_PAGE = 20
@@ -318,19 +339,172 @@ def _file_exists_safe(file_path: str | None) -> bool:
     return is_audio_reference_available(file_path, backend_name=backend_name)
 
 
+def resolve_meeting_date_window(
+    date_range: str = 'all',
+    date_from: str | None = None,
+    date_to: str | None = None,
+    reference_date: date | None = None,
+    tz_name: str | None = None,
+) -> tuple[datetime | None, datetime | None, date | None, date | None]:
+    """
+    Validate and resolve meeting date-range filters in the configured application
+    timezone (Asia/Kolkata by default) and convert bounds to UTC half-open
+    [utc_start, utc_end) datetimes without altering stored timestamps.
+    """
+    normalized_range = (date_range or 'all').strip().lower()
+    if normalized_range not in ALLOWED_MEETING_DATE_RANGES:
+        raise ValueError(
+            "Invalid date_range filter. Allowed: all, today, yesterday, last_7_days, "
+            "this_week, last_30_days, this_month, last_month, custom."
+        )
+
+    raw_from = (date_from or '').strip()
+    raw_to = (date_to or '').strip()
+    has_explicit = bool(raw_from or raw_to)
+
+    if has_explicit and normalized_range not in {'all', 'custom'}:
+        raise ValueError('Cannot combine preset date_range with explicit date_from/date_to.')
+
+    start_day: date | None = None
+    end_day: date | None = None
+    ref = reference_date or get_app_today(tz_name=tz_name)
+
+    if has_explicit:
+        if raw_from:
+            if not ISO_DATE_RE.match(raw_from):
+                raise ValueError('date_from must use YYYY-MM-DD format.')
+            try:
+                start_day = date.fromisoformat(raw_from)
+            except ValueError as exc:
+                raise ValueError('date_from is not a valid calendar date.') from exc
+        if raw_to:
+            if not ISO_DATE_RE.match(raw_to):
+                raise ValueError('date_to must use YYYY-MM-DD format.')
+            try:
+                end_day = date.fromisoformat(raw_to)
+            except ValueError as exc:
+                raise ValueError('date_to is not a valid calendar date.') from exc
+        if start_day and end_day and start_day > end_day:
+            raise ValueError('date_from cannot be after date_to.')
+    elif normalized_range not in {'all', 'custom'}:
+        if normalized_range == 'today':
+            start_day = ref
+            end_day = ref
+        elif normalized_range == 'yesterday':
+            start_day = ref - timedelta(days=1)
+            end_day = start_day
+        elif normalized_range == 'last_7_days':
+            start_day = ref - timedelta(days=6)
+            end_day = ref
+        elif normalized_range == 'this_week':
+            # Monday (0) through Sunday (6) / ref in IST
+            start_day = ref - timedelta(days=ref.weekday())
+            end_day = ref
+        elif normalized_range == 'last_30_days':
+            start_day = ref - timedelta(days=29)
+            end_day = ref
+        elif normalized_range == 'this_month':
+            start_day = ref.replace(day=1)
+            end_day = ref
+        elif normalized_range == 'last_month':
+            first_of_this_month = ref.replace(day=1)
+            end_day = first_of_this_month - timedelta(days=1)
+            start_day = end_day.replace(day=1)
+
+    tz = get_app_timezone(tz_name)
+    utc_start = (
+        datetime(start_day.year, start_day.month, start_day.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+        if start_day is not None
+        else None
+    )
+    utc_end = (
+        datetime(end_day.year, end_day.month, end_day.day, 0, 0, 0, tzinfo=tz)
+        .astimezone(timezone.utc) + timedelta(days=1)
+        if end_day is not None
+        else None
+    )
+    return utc_start, utc_end, start_day, end_day
+
+
+def _apply_meeting_list_filters(
+    stmt,
+    search_query: str = '',
+    status: str = 'all',
+    utc_start: datetime | None = None,
+    utc_end: datetime | None = None,
+):
+    """Apply consistent search, status, and date-window predicates to meeting queries."""
+    normalized_status = (status or 'all').strip().lower()
+    if normalized_status and normalized_status != 'all':
+        stmt = stmt.where(func.lower(Meeting.status) == normalized_status)
+
+    trimmed_q = (search_query or '').strip()
+    if trimmed_q:
+        escaped = (
+            trimmed_q
+            .replace('/', '//')
+            .replace('%', '/%')
+            .replace('_', '/_')
+        )
+        pattern = f'%{escaped}%'
+        stmt = stmt.where(
+            Meeting.filename.ilike(pattern, escape='/')
+            | Meeting.language.ilike(pattern, escape='/')
+            | Meeting.summary_type.ilike(pattern, escape='/')
+            | Meeting.status.ilike(pattern, escape='/')
+            | Meeting.summaries.any(MeetingSummary.summary_type.ilike(pattern, escape='/'))
+        )
+
+    if utc_start is not None:
+        stmt = stmt.where(Meeting.created_at >= utc_start)
+    if utc_end is not None:
+        stmt = stmt.where(Meeting.created_at < utc_end)
+
+    return stmt
+
+
 def list_paginated_meetings(
     page: int = 1,
     per_page: int = DEFAULT_MEETINGS_PER_PAGE,
+    search_query: str = '',
+    status: str = 'all',
+    date_range: str = 'all',
+    date_from: str | None = None,
+    date_to: str | None = None,
     reference_date: date | None = None,
     tz_name: str | None = None,
 ) -> dict:
     """
-    Fetch paginated meeting metadata without loading large transcript/summary TEXT blobs,
+    Fetch paginated lightweight meeting metadata across the entire database with
+    optional server-side search, status filter, and timezone-aware date range filter,
     using a single batch action-item query to avoid N+1 database round-trips.
     """
     ref = reference_date or get_app_today(tz_name=tz_name)
+    normalized_status = (status or 'all').strip().lower()
+    if normalized_status not in ALLOWED_MEETING_STATUS_FILTERS:
+        raise ValueError(
+            "Invalid status filter. Allowed: all, uploaded, transcribing, "
+            "transcribed, summarizing, completed, failed."
+        )
+    trimmed_q = (search_query or '').strip()
+    normalized_range = (date_range or 'all').strip().lower()
+    utc_start, utc_end, resolved_from, resolved_to = resolve_meeting_date_window(
+        date_range=normalized_range,
+        date_from=date_from,
+        date_to=date_to,
+        reference_date=ref,
+        tz_name=tz_name,
+    )
 
-    total = int(db.session.execute(db.select(func.count(Meeting.id))).scalar_one() or 0)
+    total_unfiltered = int(db.session.execute(db.select(func.count(Meeting.id))).scalar_one() or 0)
+    count_stmt = _apply_meeting_list_filters(
+        db.select(func.count(Meeting.id)),
+        search_query=trimmed_q,
+        status=normalized_status,
+        utc_start=utc_start,
+        utc_end=utc_end,
+    )
+    total = int(db.session.execute(count_stmt).scalar_one() or 0)
     pages = max(1, (total + per_page - 1) // per_page) if total > 0 else 0
 
     total_pending_action_items = int(
@@ -340,16 +514,26 @@ def list_paginated_meetings(
         or 0
     )
 
+    filters_meta = {
+        'q': trimmed_q,
+        'status': normalized_status,
+        'date_range': normalized_range,
+        'date_from': resolved_from.isoformat() if resolved_from else None,
+        'date_to': resolved_to.isoformat() if resolved_to else None,
+    }
+
     if total == 0 or (pages > 0 and page > pages):
         return {
             'items': [],
             'total': total,
+            'total_unfiltered': total_unfiltered,
             'page': page,
             'per_page': per_page,
             'pages': pages,
             'has_next': False,
             'has_prev': page > 1 and total > 0,
             'total_pending_action_items': total_pending_action_items,
+            'filters': filters_meta,
         }
 
     has_transcript_col = (
@@ -359,7 +543,7 @@ def list_paginated_meetings(
         Meeting.summary.is_not(None) & (func.length(func.trim(Meeting.summary)) > 0)
     ).label('has_summary')
 
-    stmt = (
+    stmt = _apply_meeting_list_filters(
         db.select(
             Meeting.id,
             Meeting.filename,
@@ -371,11 +555,12 @@ def list_paginated_meetings(
             Meeting.created_at,
             has_transcript_col,
             has_summary_col,
-        )
-        .order_by(Meeting.created_at.desc(), Meeting.id.desc())
-        .offset((page - 1) * per_page)
-        .limit(per_page)
-    )
+        ),
+        search_query=trimmed_q,
+        status=normalized_status,
+        utc_start=utc_start,
+        utc_end=utc_end,
+    ).order_by(Meeting.created_at.desc(), Meeting.id.desc()).offset((page - 1) * per_page).limit(per_page)
     rows = db.session.execute(stmt).all()
     meeting_ids = [row.id for row in rows]
 
@@ -422,12 +607,14 @@ def list_paginated_meetings(
     return {
         'items': items_payload,
         'total': total,
+        'total_unfiltered': total_unfiltered,
         'page': page,
         'per_page': per_page,
         'pages': pages,
         'has_next': page < pages,
         'has_prev': page > 1,
         'total_pending_action_items': total_pending_action_items,
+        'filters': filters_meta,
     }
 
 

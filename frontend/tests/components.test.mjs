@@ -984,3 +984,115 @@ test('SummaryCard isolates perspectives when Technical is generated before Execu
   );
   assert.match(legacyHtml, /Legacy executive note/);
 });
+
+test('buildMeetingsListUrl serializes global search, status, date range, and pagination cleanly', async () => {
+  const { buildMeetingsListUrl, DEFAULT_HISTORY_FILTERS, hasActiveHistoryFilters } = await loadModule(
+    'src/utils/meetingFilters.js'
+  );
+
+  assert.equal(hasActiveHistoryFilters(DEFAULT_HISTORY_FILTERS), false);
+  assert.equal(
+    buildMeetingsListUrl('http://localhost:5000/api/meetings', { page: 1, ...DEFAULT_HISTORY_FILTERS }),
+    'http://localhost:5000/api/meetings'
+  );
+
+  assert.equal(
+    buildMeetingsListUrl('http://localhost:5000/api/meetings', {
+      page: 2,
+      q: '  sprint sync ',
+      status: 'completed',
+      date_range: 'last_7_days',
+    }),
+    'http://localhost:5000/api/meetings?page=2&q=sprint+sync&status=completed&date_range=last_7_days'
+  );
+
+  assert.equal(
+    buildMeetingsListUrl('http://localhost:5000/api/meetings', {
+      page: 1,
+      q: 'standup',
+      status: 'failed',
+      date_range: 'custom',
+      date_from: '2026-12-01',
+      date_to: '2026-12-22',
+    }),
+    'http://localhost:5000/api/meetings?q=standup&status=failed&date_from=2026-12-01&date_to=2026-12-22'
+  );
+});
+
+test('MeetingHistory supports server-side search, status/date filters, custom dates, empty matches, and Recently Opened', async () => {
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+  const referenceDate = new Date('2026-12-22T06:30:00Z');
+
+  const filteredHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        { id: 8, filename: 'Page2_Match.wav', status: 'completed', created_at: '2026-12-20T05:00:00Z', has_summary: true },
+      ],
+      pagination: { page: 1, per_page: 20, total: 1, pages: 1, has_next: false, has_prev: false },
+      totalUnfiltered: 12,
+      filters: { q: 'Page2', status: 'completed', date_range: 'custom', date_from: '2026-12-15', date_to: '2026-12-22' },
+      onChangeFilters: () => {},
+      onResetFilters: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+
+  assert.match(filteredHtml, /placeholder="Search all meetings\.\.\."/);
+  assert.match(filteredHtml, /aria-label="Filter by date range"/);
+  assert.match(filteredHtml, /aria-label="Filter meetings from date"/);
+  assert.match(filteredHtml, /aria-label="Filter meetings to date"/);
+  assert.match(filteredHtml, /Showing 1 of 12 matching meetings/);
+  assert.match(filteredHtml, /Page2_Match\.wav/);
+
+  const emptyMatchHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [],
+      pagination: { page: 1, per_page: 20, total: 0, pages: 0, has_next: false, has_prev: false },
+      totalUnfiltered: 12,
+      filters: { q: 'missing', status: 'all', date_range: 'all', date_from: '', date_to: '' },
+      onChangeFilters: () => {},
+      onResetFilters: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+  assert.match(emptyMatchHtml, /No matching meetings/);
+  assert.match(emptyMatchHtml, /Clear filters/);
+
+  const unfilteredHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        { id: 1, filename: 'Today_Brief.wav', status: 'completed', created_at: '2026-12-22T05:00:00Z', has_summary: true },
+      ],
+      recentlyOpenedIds: [1],
+      pagination: { page: 1, per_page: 20, total: 1, pages: 1, has_next: false, has_prev: false },
+      totalUnfiltered: 1,
+      filters: { q: '', status: 'all', date_range: 'all', date_from: '', date_to: '' },
+      onChangeFilters: () => {},
+      onResetFilters: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+  assert.match(unfilteredHtml, /Recently Opened/);
+});
+
+test('TranscriptViewer uses a centered reading container aligned with AudioPlayer without left-heavy overflow', async () => {
+  const TranscriptViewer = await loadComponent('src/components/TranscriptViewer.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(TranscriptViewer, {
+      transcript: 'Speaker A: Full balanced paragraph across the workspace.\n\nSpeaker B: Wrapped cleanly without right void.',
+      segments: [{ id: 1, start: 0, end: 4, text: 'Speaker A: Full balanced paragraph across the workspace.' }],
+      audioUrl: 'http://localhost:5000/api/meetings/1/audio',
+      filename: 'Balanced_Transcript_Test.wav',
+      onSummarize: () => {},
+    })
+  );
+
+  assert.match(html, /max-w-4xl mx-auto/);
+  assert.match(html, /text-left whitespace-pre-wrap break-words/);
+  assert.doesNotMatch(html, /max-w-3xl/);
+  assert.match(html, /Recording Playback/);
+  assert.match(html, /Balanced_Transcript_Test\.wav/);
+});

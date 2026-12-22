@@ -21,6 +21,14 @@ import {
   getMeetingStatusKey,
   parseMeetingTimestamp,
 } from '../utils/dateGrouping';
+import {
+  DEFAULT_HISTORY_FILTERS,
+  MEETING_DATE_RANGE_OPTIONS,
+  MEETING_STATUS_OPTIONS,
+  hasActiveHistoryFilters,
+} from '../utils/meetingFilters';
+
+export const HISTORY_SEARCH_DEBOUNCE_MS = 300;
 
 const STATUS_META = {
   summary_ready: { label: 'Summary Ready', dot: 'bg-accent', text: 'text-secondary' },
@@ -117,14 +125,28 @@ export default function MeetingHistory({
   isLoading = false,
   error = null,
   pagination = null,
+  totalUnfiltered = null,
+  filters = null,
+  onChangeFilters = null,
+  onResetFilters = null,
   onPageChange,
   recentlyOpenedIds = [],
   searchInputRef = null,
   referenceDate,
 }) {
+  const isServerFiltered = typeof onChangeFilters === 'function';
   const [deleteTargetMeeting, setDeleteTargetMeeting] = useState(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'summary_ready' | 'transcribed' | 'uploaded' | 'failed'
+  const [localFilters, setLocalFilters] = useState(() => ({ ...DEFAULT_HISTORY_FILTERS }));
+  const activeFilters = isServerFiltered ? { ...DEFAULT_HISTORY_FILTERS, ...(filters || {}) } : localFilters;
+
+  const [searchInput, setSearchInput] = useState(activeFilters.q || '');
+  const [showCustomDates, setShowCustomDates] = useState(
+    activeFilters.date_range === 'custom' || Boolean(activeFilters.date_from || activeFilters.date_to)
+  );
+  const [draftDateFrom, setDraftDateFrom] = useState(activeFilters.date_from || '');
+  const [draftDateTo, setDraftDateTo] = useState(activeFilters.date_to || '');
+  const [dateRangeError, setDateRangeError] = useState(null);
+
   const [sortOrder, setSortOrder] = useState('newest'); // 'newest' | 'oldest' | 'recent'
   const [collapsedGroups, setCollapsedGroups] = useState({});
   const [isRecentCollapsed, setIsRecentCollapsed] = useState(false);
@@ -132,6 +154,32 @@ export default function MeetingHistory({
 
   const cancelButtonRef = useRef(null);
   const libraryCloseButtonRef = useRef(null);
+  const searchDebounceRef = useRef(null);
+  const activeFiltersRef = useRef(activeFilters);
+  activeFiltersRef.current = activeFilters;
+
+  useEffect(() => {
+    setSearchInput(activeFilters.q || '');
+  }, [activeFilters.q]);
+
+  useEffect(() => {
+    setDraftDateFrom(activeFilters.date_from || '');
+    setDraftDateTo(activeFilters.date_to || '');
+    if (activeFilters.date_range === 'custom' || activeFilters.date_from || activeFilters.date_to) {
+      setShowCustomDates(true);
+    } else if (activeFilters.date_range !== 'custom') {
+      setShowCustomDates(false);
+      setDateRangeError(null);
+    }
+  }, [activeFilters.date_range, activeFilters.date_from, activeFilters.date_to]);
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!deleteTargetMeeting) return undefined;
@@ -182,14 +230,154 @@ export default function MeetingHistory({
     }));
   };
 
-  const clearLibraryFilters = () => {
-    setSearchQuery('');
-    setStatusFilter('all');
-    if (sortOrder === 'recent') setSortOrder('newest');
+  const commitFilters = (nextFilters) => {
+    if (isServerFiltered) {
+      onChangeFilters(nextFilters);
+    } else {
+      setLocalFilters(nextFilters);
+    }
   };
 
-  const normalizedSearch = searchQuery.trim().toLowerCase();
-  const hasActiveFilters = Boolean(normalizedSearch) || statusFilter !== 'all';
+  const handleSearchChange = (value) => {
+    setSearchInput(value);
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+    }
+    if (!isServerFiltered) {
+      setLocalFilters((prev) => ({ ...prev, q: value }));
+      return;
+    }
+    searchDebounceRef.current = setTimeout(() => {
+      commitFilters({
+        ...activeFiltersRef.current,
+        q: value,
+      });
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
+  };
+
+  const handleSearchSubmitNow = () => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    commitFilters({
+      ...activeFiltersRef.current,
+      q: searchInput,
+    });
+  };
+
+  const handleClearSearch = () => {
+    setSearchInput('');
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    commitFilters({
+      ...activeFiltersRef.current,
+      q: '',
+    });
+  };
+
+  const handleStatusChange = (nextStatus) => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    commitFilters({
+      ...activeFiltersRef.current,
+      q: searchInput,
+      status: nextStatus,
+    });
+  };
+
+  const handleDateRangeSelect = (nextRange) => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    setDateRangeError(null);
+    if (nextRange === 'custom') {
+      setShowCustomDates(true);
+      if (draftDateFrom || draftDateTo) {
+        commitFilters({
+          ...activeFiltersRef.current,
+          q: searchInput,
+          date_range: 'custom',
+          date_from: draftDateFrom,
+          date_to: draftDateTo,
+        });
+      }
+      return;
+    }
+
+    setShowCustomDates(false);
+    setDraftDateFrom('');
+    setDraftDateTo('');
+    commitFilters({
+      ...activeFiltersRef.current,
+      q: searchInput,
+      date_range: nextRange,
+      date_from: '',
+      date_to: '',
+    });
+  };
+
+  const handleCustomDateChange = (field, value) => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    const nextFrom = field === 'date_from' ? value : draftDateFrom;
+    const nextTo = field === 'date_to' ? value : draftDateTo;
+    setDraftDateFrom(nextFrom);
+    setDraftDateTo(nextTo);
+
+    if (nextFrom && nextTo && nextFrom > nextTo) {
+      setDateRangeError('Start date must be on or before end date.');
+      return;
+    }
+
+    setDateRangeError(null);
+    commitFilters({
+      ...activeFiltersRef.current,
+      q: searchInput,
+      date_range: nextFrom || nextTo ? 'custom' : 'all',
+      date_from: nextFrom,
+      date_to: nextTo,
+    });
+  };
+
+  const clearLibraryFilters = () => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    setSearchInput('');
+    setShowCustomDates(false);
+    setDraftDateFrom('');
+    setDraftDateTo('');
+    setDateRangeError(null);
+    if (sortOrder === 'recent') setSortOrder('newest');
+
+    if (isServerFiltered) {
+      if (typeof onResetFilters === 'function') {
+        onResetFilters();
+      } else {
+        onChangeFilters({ ...DEFAULT_HISTORY_FILTERS });
+      }
+    } else {
+      setLocalFilters({ ...DEFAULT_HISTORY_FILTERS });
+    }
+  };
+
+  const normalizedSearch = searchInput.trim().toLowerCase();
+  const hasActiveFilters = hasActiveHistoryFilters({
+    ...activeFilters,
+    q: searchInput,
+    date_range: showCustomDates && activeFilters.date_range === 'all' && !activeFilters.date_from && !activeFilters.date_to
+      ? 'all'
+      : activeFilters.date_range,
+  });
 
   const recentMeetings = useMemo(() => {
     if (!Array.isArray(recentlyOpenedIds) || recentlyOpenedIds.length === 0) return [];
@@ -198,15 +386,24 @@ export default function MeetingHistory({
   }, [meetings, recentlyOpenedIds]);
 
   const filteredAndSortedMeetings = useMemo(() => {
-    const filtered = meetings.filter((m) => {
-      if (normalizedSearch && !(m.filename || '').toLowerCase().includes(normalizedSearch)) {
-        return false;
-      }
-      if (statusFilter !== 'all' && getMeetingStatusKey(m) !== statusFilter) {
-        return false;
-      }
-      return true;
-    });
+    const filtered = isServerFiltered
+      ? meetings
+      : meetings.filter((m) => {
+          if (normalizedSearch && !(m.filename || '').toLowerCase().includes(normalizedSearch)) {
+            return false;
+          }
+          if (activeFilters.status !== 'all') {
+            const rawStatus = (m.status || '').toLowerCase();
+            const statusKey = getMeetingStatusKey(m);
+            const matchesCompletedAlias =
+              activeFilters.status === 'completed' &&
+              (rawStatus === 'completed' || rawStatus === 'summarized' || statusKey === 'summary_ready');
+            if (rawStatus !== activeFilters.status && statusKey !== activeFilters.status && !matchesCompletedAlias) {
+              return false;
+            }
+          }
+          return true;
+        });
 
     if (sortOrder === 'oldest') {
       return [...filtered].sort((a, b) => {
@@ -229,7 +426,7 @@ export default function MeetingHistory({
     }
 
     return filtered;
-  }, [meetings, normalizedSearch, statusFilter, sortOrder, recentlyOpenedIds]);
+  }, [isServerFiltered, meetings, normalizedSearch, activeFilters.status, sortOrder, recentlyOpenedIds]);
 
   const refTimeMs = useMemo(
     () => (referenceDate instanceof Date ? referenceDate.getTime() : referenceDate),
@@ -257,7 +454,7 @@ export default function MeetingHistory({
       );
     }
 
-    if (meetings.length === 0) {
+    if (meetings.length === 0 && !hasActiveFilters) {
       return (
         <div className="text-center py-10 px-3 flex flex-col items-center">
           <Inbox className="w-5 h-5 text-muted mb-2" />
@@ -275,8 +472,8 @@ export default function MeetingHistory({
           <Search className="w-5 h-5 text-muted" />
           <p className="text-xs font-medium text-ink">No matching meetings</p>
           <p className="text-[11px] text-secondary max-w-[210px] leading-relaxed">
-            {pagination?.pages > 1
-              ? `No matches in the ${meetings.length} loaded meetings on page ${pagination.page}.`
+            {isServerFiltered
+              ? 'No meetings across your library match the active search or filters.'
               : 'Try a different filename or clear the active status filter.'}
           </p>
           <button
@@ -407,6 +604,10 @@ export default function MeetingHistory({
     );
   };
 
+  const displayedTotal = totalUnfiltered ?? pagination?.total ?? meetings.length;
+  const displayedMatched = pagination?.total ?? filteredAndSortedMeetings.length;
+  const selectDateRangeValue = showCustomDates ? 'custom' : (activeFilters.date_range || 'all');
+
   return (
     <>
       <div className="flex-1 min-h-0 flex flex-col">
@@ -415,15 +616,15 @@ export default function MeetingHistory({
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-secondary truncate">
               Meeting History
-              {pagination?.total > 0 && (
+              {displayedTotal > 0 && (
                 <span className="ml-1.5 font-medium text-muted tabular-nums">
-                  ({pagination.total})
+                  ({displayedTotal})
                 </span>
               )}
             </h3>
 
             <div className="flex items-center space-x-1 flex-shrink-0">
-              {meetings.length > 0 && (
+              {(meetings.length > 0 || hasActiveFilters) && (
                 <button
                   type="button"
                   onClick={() => setIsLibraryModalOpen(true)}
@@ -459,15 +660,21 @@ export default function MeetingHistory({
                 ref={searchInputRef}
                 type="search"
                 aria-label="Search meeting history"
-                placeholder="Search loaded meetings..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={isServerFiltered ? 'Search all meetings...' : 'Search loaded meetings...'}
+                value={searchInput}
+                onChange={(e) => handleSearchChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSearchSubmitNow();
+                  }
+                }}
                 className="w-full h-7 bg-input border border-line rounded-md pl-7 pr-7 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent transition-colors"
               />
-              {searchQuery ? (
+              {searchInput ? (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  onClick={handleClearSearch}
                   aria-label="Clear meeting search"
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-secondary hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 rounded"
                 >
@@ -483,29 +690,66 @@ export default function MeetingHistory({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
               <select
                 aria-label="Filter by processing status"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="flex-1 min-w-0 h-7 bg-input border border-line rounded-md px-2 text-[11px] text-body focus:outline-none focus:border-accent"
+                value={activeFilters.status}
+                onChange={(e) => handleStatusChange(e.target.value)}
+                className="w-full min-w-0 h-7 bg-input border border-line rounded-md px-1.5 text-[11px] text-body focus:outline-none focus:border-accent"
               >
-                <option value="all">All statuses</option>
-                <option value="summary_ready">Summary Ready</option>
-                <option value="transcribed">Transcribed</option>
-                <option value="uploaded">Uploaded</option>
-                <option value="failed">Failed</option>
+                {MEETING_STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
               </select>
 
+              <select
+                aria-label="Filter by date range"
+                value={selectDateRangeValue}
+                onChange={(e) => handleDateRangeSelect(e.target.value)}
+                className="w-full min-w-0 h-7 bg-input border border-line rounded-md px-1.5 text-[11px] text-body focus:outline-none focus:border-accent"
+              >
+                {MEETING_DATE_RANGE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {showCustomDates && (
+              <div className="space-y-1">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="date"
+                    aria-label="Filter meetings from date"
+                    value={draftDateFrom}
+                    onChange={(e) => handleCustomDateChange('date_from', e.target.value)}
+                    className="w-full min-w-0 h-7 bg-input border border-line rounded-md px-1.5 text-[10px] text-body focus:outline-none focus:border-accent"
+                  />
+                  <input
+                    type="date"
+                    aria-label="Filter meetings to date"
+                    value={draftDateTo}
+                    onChange={(e) => handleCustomDateChange('date_to', e.target.value)}
+                    className="w-full min-w-0 h-7 bg-input border border-line rounded-md px-1.5 text-[10px] text-body focus:outline-none focus:border-accent"
+                  />
+                </div>
+                {dateRangeError && (
+                  <p role="alert" className="text-[10px] text-status-danger leading-tight">
+                    {dateRangeError}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-1.5">
               <select
                 aria-label="Sort loaded meetings"
                 value={sortOrder}
                 onChange={(e) => setSortOrder(e.target.value)}
-                className="w-24 flex-shrink-0 h-7 bg-input border border-line rounded-md px-1.5 text-[11px] text-body focus:outline-none focus:border-accent"
+                className="flex-1 min-w-0 h-6 bg-input border border-line rounded-md px-1.5 text-[11px] text-secondary focus:outline-none focus:border-accent"
               >
-                <option value="newest">Newest</option>
-                <option value="oldest">Oldest</option>
-                {recentMeetings.length > 0 && <option value="recent">Recent</option>}
+                <option value="newest">Sort: Newest</option>
+                <option value="oldest">Sort: Oldest</option>
+                {recentMeetings.length > 0 && <option value="recent">Sort: Recent</option>}
               </select>
 
               {hasActiveFilters && (
@@ -514,16 +758,19 @@ export default function MeetingHistory({
                   onClick={clearLibraryFilters}
                   aria-label="Reset meeting history filters"
                   title="Clear search & filters"
-                  className="h-7 px-1.5 rounded-md bg-elevated hover:bg-subtle border border-line text-secondary hover:text-ink transition-colors flex-shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                  className="h-6 px-2 rounded-md bg-elevated hover:bg-subtle border border-line text-[10px] font-medium text-secondary hover:text-ink transition-colors flex-shrink-0 inline-flex items-center space-x-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                 >
-                  <RotateCcw className="w-3 h-3" />
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Clear</span>
                 </button>
               )}
             </div>
 
-            {hasActiveFilters && pagination?.pages > 1 && (
-              <p className="text-[10px] text-muted leading-tight">
-                Filtering {meetings.length} loaded meetings (page {pagination.page} of {pagination.pages})
+            {hasActiveFilters && (
+              <p className="text-[10px] text-muted leading-tight tabular-nums">
+                {isServerFiltered
+                  ? `Showing ${displayedMatched} of ${displayedTotal} matching meetings`
+                  : `Showing ${filteredAndSortedMeetings.length} of ${meetings.length} loaded meetings`}
               </p>
             )}
           </div>
@@ -633,52 +880,108 @@ export default function MeetingHistory({
               </button>
             </div>
 
-            <div className="px-5 py-3 border-b border-line-subtle bg-sidebar/50 flex flex-wrap items-center gap-2 flex-shrink-0">
-              <div className="relative flex-1 min-w-[180px]">
-                <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="search"
-                  aria-label="Search meetings in library"
-                  placeholder="Search filenames on current page..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full h-8 bg-input border border-line rounded-lg pl-8 pr-8 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
-                />
-                {searchQuery && (
+            <div className="px-5 py-3 border-b border-line-subtle bg-sidebar/50 space-y-2 flex-shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    aria-label="Search meetings in library"
+                    placeholder={isServerFiltered ? 'Search all meetings...' : 'Search filenames on current page...'}
+                    value={searchInput}
+                    onChange={(e) => handleSearchChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleSearchSubmitNow();
+                      }
+                    }}
+                    className="w-full h-8 bg-input border border-line rounded-lg pl-8 pr-8 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
+                  />
+                  {searchInput && (
+                    <button
+                      type="button"
+                      onClick={handleClearSearch}
+                      aria-label="Clear search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondary hover:text-ink"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <select
+                  aria-label="Library status filter"
+                  value={activeFilters.status}
+                  onChange={(e) => handleStatusChange(e.target.value)}
+                  className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
+                >
+                  {MEETING_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Library date range filter"
+                  value={selectDateRangeValue}
+                  onChange={(e) => handleDateRangeSelect(e.target.value)}
+                  className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
+                >
+                  {MEETING_DATE_RANGE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Library sort order"
+                  value={sortOrder}
+                  onChange={(e) => setSortOrder(e.target.value)}
+                  className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
+                >
+                  <option value="newest">Newest</option>
+                  <option value="oldest">Oldest</option>
+                  {recentMeetings.length > 0 && <option value="recent">Recently Opened</option>}
+                </select>
+
+                {hasActiveFilters && (
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
-                    aria-label="Clear search"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondary hover:text-ink"
+                    onClick={clearLibraryFilters}
+                    className="h-8 px-2.5 rounded-lg bg-elevated hover:bg-subtle border border-line text-xs font-medium text-secondary hover:text-ink inline-flex items-center space-x-1 transition-colors"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Clear</span>
                   </button>
                 )}
               </div>
 
-              <select
-                aria-label="Library status filter"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
-              >
-                <option value="all">All statuses</option>
-                <option value="summary_ready">Summary Ready</option>
-                <option value="transcribed">Transcribed</option>
-                <option value="uploaded">Uploaded</option>
-                <option value="failed">Failed</option>
-              </select>
-
-              <select
-                aria-label="Library sort order"
-                value={sortOrder}
-                onChange={(e) => setSortOrder(e.target.value)}
-                className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
-              >
-                <option value="newest">Newest</option>
-                <option value="oldest">Oldest</option>
-                {recentMeetings.length > 0 && <option value="recent">Recently Opened</option>}
-              </select>
+              {showCustomDates && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="inline-flex items-center space-x-1.5 text-secondary">
+                    <span>From</span>
+                    <input
+                      type="date"
+                      aria-label="Library from date"
+                      value={draftDateFrom}
+                      onChange={(e) => handleCustomDateChange('date_from', e.target.value)}
+                      className="h-7 bg-input border border-line rounded-md px-2 text-xs text-body focus:outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="inline-flex items-center space-x-1.5 text-secondary">
+                    <span>To</span>
+                    <input
+                      type="date"
+                      aria-label="Library to date"
+                      value={draftDateTo}
+                      onChange={(e) => handleCustomDateChange('date_to', e.target.value)}
+                      className="h-7 bg-input border border-line rounded-md px-2 text-xs text-body focus:outline-none focus:border-accent"
+                    />
+                  </label>
+                  {dateRangeError && (
+                    <span role="alert" className="text-status-danger text-[11px]">{dateRangeError}</span>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-4" style={{ scrollbarGutter: 'stable' }}>

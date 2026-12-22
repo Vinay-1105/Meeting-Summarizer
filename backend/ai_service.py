@@ -41,13 +41,14 @@ def _execute_with_rate_limit_backoff(
     operation_name: str,
     max_retries: int = MAX_GROQ_RATE_LIMIT_RETRIES,
     sleep_fn=None,
-    jitter_fn=random.uniform,
+    jitter_fn=None,
 ):
     """
     Execute a Groq request with bounded exponential backoff + jitter strictly on RateLimitError.
     Respects Retry-After headers when present and never retries unrelated errors.
     """
     sleep_impl = sleep_fn or time.sleep
+    jitter_impl = jitter_fn or random.uniform
     attempt = 0
     while True:
         try:
@@ -59,7 +60,7 @@ def _execute_with_rate_limit_backoff(
             delay = (
                 retry_after
                 if retry_after is not None
-                else min(8.0, (1.5 * (2 ** attempt)) + float(jitter_fn(0.0, 0.75)))
+                else min(8.0, (1.5 * (2 ** attempt)) + float(jitter_impl(0.0, 0.75)))
             )
             logger.warning(
                 'Groq rate limit hit during %s (attempt=%s/%s); retrying in %.2fs',
