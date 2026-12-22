@@ -1,20 +1,112 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  History,
   Trash2,
-  Clock,
   ChevronRight,
   ChevronLeft,
+  ChevronDown,
   RefreshCw,
-  Sparkles,
-  AudioLines,
   Inbox,
   AlertTriangle,
   AlertCircle,
   Loader2,
+  Search,
+  Maximize2,
+  Clock,
+  RotateCcw,
   X
 } from 'lucide-react';
 import { formatIST } from '../utils/formatters';
+import {
+  groupMeetingsByDate,
+  getMeetingStatusKey,
+  parseMeetingTimestamp,
+} from '../utils/dateGrouping';
+
+const STATUS_META = {
+  summary_ready: { label: 'Summary Ready', dot: 'bg-accent', text: 'text-secondary' },
+  transcribed: { label: 'Transcribed', dot: 'bg-accent-secondary', text: 'text-secondary' },
+  failed: { label: 'Failed', dot: 'bg-status-danger', text: 'text-status-danger font-medium' },
+  uploaded: { label: 'Uploaded', dot: 'bg-muted', text: 'text-secondary' },
+};
+
+function MeetingRow({
+  meeting,
+  isSelected,
+  onSelect,
+  onRequestDelete,
+  comfortable = false,
+}) {
+  const statusKey = getMeetingStatusKey(meeting);
+  const statusMeta = STATUS_META[statusKey] || STATUS_META.uploaded;
+  const insights = meeting?.task_insights;
+
+  return (
+    <div
+      className={`relative rounded-lg border-l-2 transition-colors duration-150 group ${
+        isSelected
+          ? 'bg-elevated border-l-accent'
+          : 'border-l-transparent hover:bg-elevated/60'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => onSelect(meeting)}
+        aria-current={isSelected ? 'true' : undefined}
+        title={meeting.filename}
+        className={`w-full ${
+          comfortable ? 'py-2.5 pl-3 pr-9' : 'py-2 pl-2.5 pr-2'
+        } text-left flex flex-col space-y-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70`}
+      >
+        <p
+          className={`text-xs font-medium truncate w-full ${comfortable ? '' : 'pr-6'} ${
+            isSelected ? 'text-ink' : 'text-body group-hover:text-ink'
+          }`}
+        >
+          {meeting.filename}
+        </p>
+
+        <div className="flex items-center space-x-1.5 text-[11px] text-secondary min-w-0">
+          <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusMeta.dot}`} />
+          <span className={`whitespace-nowrap flex-shrink-0 ${statusMeta.text}`}>
+            {statusMeta.label}
+          </span>
+          <span className="text-muted/60 flex-shrink-0">·</span>
+          <span className="truncate tabular-nums">
+            {meeting.created_at ? formatIST(meeting.created_at) : 'Undated'}
+          </span>
+        </div>
+
+        {insights && insights.total > 0 && (
+          <div className="flex items-center space-x-1.5 text-[10px] text-secondary tabular-nums">
+            <span>
+              {insights.completed}/{insights.total} tasks ({insights.completion_percentage}%)
+            </span>
+            {insights.overdue > 0 && (
+              <>
+                <span className="text-muted/60">·</span>
+                <span className="text-status-danger font-medium">
+                  {insights.overdue} overdue
+                </span>
+              </>
+            )}
+          </div>
+        )}
+      </button>
+
+      {onRequestDelete && (
+        <button
+          type="button"
+          onClick={(e) => onRequestDelete(e, meeting)}
+          aria-label={`Delete ${meeting.filename}`}
+          title="Delete meeting recording"
+          className="absolute top-2 right-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 p-1 text-secondary hover:text-status-danger hover:bg-status-dangerBg/60 rounded transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-danger/70"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default function MeetingHistory({
   meetings = [],
@@ -26,13 +118,23 @@ export default function MeetingHistory({
   error = null,
   pagination = null,
   onPageChange,
+  recentlyOpenedIds = [],
+  searchInputRef = null,
+  referenceDate,
 }) {
   const [deleteTargetMeeting, setDeleteTargetMeeting] = useState(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'summary_ready' | 'transcribed' | 'uploaded' | 'failed'
+  const [sortOrder, setSortOrder] = useState('newest'); // 'newest' | 'oldest' | 'recent'
+  const [collapsedGroups, setCollapsedGroups] = useState({});
+  const [isRecentCollapsed, setIsRecentCollapsed] = useState(false);
+  const [isLibraryModalOpen, setIsLibraryModalOpen] = useState(false);
+
   const cancelButtonRef = useRef(null);
+  const libraryCloseButtonRef = useRef(null);
 
   useEffect(() => {
     if (!deleteTargetMeeting) return undefined;
-
     cancelButtonRef.current?.focus();
 
     const handleKeyDown = (e) => {
@@ -40,10 +142,22 @@ export default function MeetingHistory({
         setDeleteTargetMeeting(null);
       }
     };
-
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [deleteTargetMeeting]);
+
+  useEffect(() => {
+    if (!isLibraryModalOpen) return undefined;
+    libraryCloseButtonRef.current?.focus();
+
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setIsLibraryModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isLibraryModalOpen]);
 
   const handleDeleteClick = (e, meeting) => {
     e.stopPropagation();
@@ -61,59 +175,375 @@ export default function MeetingHistory({
     setDeleteTargetMeeting(null);
   };
 
+  const toggleGroup = (groupId) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+  };
+
+  const clearLibraryFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    if (sortOrder === 'recent') setSortOrder('newest');
+  };
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasActiveFilters = Boolean(normalizedSearch) || statusFilter !== 'all';
+
+  const recentMeetings = useMemo(() => {
+    if (!Array.isArray(recentlyOpenedIds) || recentlyOpenedIds.length === 0) return [];
+    const byId = new Map(meetings.map((m) => [m.id, m]));
+    return recentlyOpenedIds.map((id) => byId.get(id)).filter(Boolean);
+  }, [meetings, recentlyOpenedIds]);
+
+  const filteredAndSortedMeetings = useMemo(() => {
+    const filtered = meetings.filter((m) => {
+      if (normalizedSearch && !(m.filename || '').toLowerCase().includes(normalizedSearch)) {
+        return false;
+      }
+      if (statusFilter !== 'all' && getMeetingStatusKey(m) !== statusFilter) {
+        return false;
+      }
+      return true;
+    });
+
+    if (sortOrder === 'oldest') {
+      return [...filtered].sort((a, b) => {
+        const ta = parseMeetingTimestamp(a?.created_at)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+        const tb = parseMeetingTimestamp(b?.created_at)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+        return ta - tb;
+      });
+    }
+
+    if (sortOrder === 'recent') {
+      const rank = new Map(recentlyOpenedIds.map((id, idx) => [id, idx]));
+      return [...filtered].sort((a, b) => {
+        const ra = rank.has(a.id) ? rank.get(a.id) : Number.MAX_SAFE_INTEGER;
+        const rb = rank.has(b.id) ? rank.get(b.id) : Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        const ta = parseMeetingTimestamp(a?.created_at)?.getTime() ?? 0;
+        const tb = parseMeetingTimestamp(b?.created_at)?.getTime() ?? 0;
+        return tb - ta;
+      });
+    }
+
+    return filtered;
+  }, [meetings, normalizedSearch, statusFilter, sortOrder, recentlyOpenedIds]);
+
+  const refTimeMs = useMemo(
+    () => (referenceDate instanceof Date ? referenceDate.getTime() : referenceDate),
+    [referenceDate]
+  );
+
+  const groupedMeetings = useMemo(() => {
+    if (sortOrder === 'recent') return [];
+    const ref = refTimeMs !== undefined ? new Date(refTimeMs) : new Date();
+    const groups = groupMeetingsByDate(filteredAndSortedMeetings, { referenceDate: ref });
+    return sortOrder === 'oldest' ? [...groups].reverse() : groups;
+  }, [filteredAndSortedMeetings, sortOrder, refTimeMs]);
+
   const showPagination = Boolean(pagination && pagination.pages > 1 && onPageChange);
+  const showRecentlyOpenedStrip =
+    sortOrder === 'newest' && !hasActiveFilters && recentMeetings.length > 0;
+
+  const renderLibrarySections = (comfortable = false) => {
+    if (isLoading && meetings.length === 0) {
+      return (
+        <div className="text-center py-10 px-3 flex flex-col items-center space-y-2">
+          <Loader2 className="w-4 h-4 text-accent animate-spin" />
+          <p className="text-xs text-secondary">Loading meeting history...</p>
+        </div>
+      );
+    }
+
+    if (meetings.length === 0) {
+      return (
+        <div className="text-center py-10 px-3 flex flex-col items-center">
+          <Inbox className="w-5 h-5 text-muted mb-2" />
+          <p className="text-xs font-medium text-ink">No meeting recordings yet</p>
+          <p className="text-[11px] text-secondary mt-1 max-w-[200px] leading-relaxed">
+            Upload an MP3, WAV, or M4A recording to start building your searchable library.
+          </p>
+        </div>
+      );
+    }
+
+    if (filteredAndSortedMeetings.length === 0) {
+      return (
+        <div className="text-center py-8 px-3 flex flex-col items-center space-y-2">
+          <Search className="w-5 h-5 text-muted" />
+          <p className="text-xs font-medium text-ink">No matching meetings</p>
+          <p className="text-[11px] text-secondary max-w-[210px] leading-relaxed">
+            {pagination?.pages > 1
+              ? `No matches in the ${meetings.length} loaded meetings on page ${pagination.page}.`
+              : 'Try a different filename or clear the active status filter.'}
+          </p>
+          <button
+            type="button"
+            onClick={clearLibraryFilters}
+            className="mt-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-subtle border border-line text-[11px] font-medium text-ink inline-flex items-center space-x-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Clear filters</span>
+          </button>
+        </div>
+      );
+    }
+
+    if (sortOrder === 'recent') {
+      return (
+        <div className="space-y-0.5">
+          {filteredAndSortedMeetings.map((meeting) => (
+            <MeetingRow
+              key={meeting.id}
+              meeting={meeting}
+              isSelected={activeMeetingId === meeting.id}
+              onSelect={(m) => {
+                onSelectMeeting(m);
+                setIsLibraryModalOpen(false);
+              }}
+              onRequestDelete={handleDeleteClick}
+              comfortable={comfortable}
+            />
+          ))}
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-2.5">
+        {showRecentlyOpenedStrip && (
+          <section aria-label="Recently opened meetings" className="pb-1.5 border-b border-line-subtle">
+            <button
+              type="button"
+              aria-expanded={!isRecentCollapsed}
+              onClick={() => setIsRecentCollapsed((prev) => !prev)}
+              className="w-full px-2 py-1 flex items-center justify-between text-left rounded-md hover:bg-elevated/50 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+            >
+              <span className="inline-flex items-center space-x-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent">
+                <Clock className="w-3 h-3" />
+                <span>Recently Opened</span>
+              </span>
+              <span className="inline-flex items-center space-x-1.5 text-[10px] text-muted tabular-nums">
+                <span>{recentMeetings.length}</span>
+                <ChevronDown
+                  className={`w-3 h-3 transition-transform duration-150 ${
+                    isRecentCollapsed ? '-rotate-90' : ''
+                  }`}
+                />
+              </span>
+            </button>
+            {!isRecentCollapsed && (
+              <div className="mt-1 space-y-0.5">
+                {recentMeetings.map((meeting) => (
+                  <MeetingRow
+                    key={`recent-${meeting.id}`}
+                    meeting={meeting}
+                    isSelected={activeMeetingId === meeting.id}
+                    onSelect={(m) => {
+                      onSelectMeeting(m);
+                      setIsLibraryModalOpen(false);
+                    }}
+                    onRequestDelete={handleDeleteClick}
+                    comfortable={comfortable}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {groupedMeetings.map((group) => {
+          const isCollapsed = Boolean(collapsedGroups[group.id]);
+          return (
+            <section
+              key={group.id}
+              aria-label={`${group.label} meetings`}
+              className="pt-0.5"
+            >
+              <button
+                type="button"
+                aria-expanded={!isCollapsed}
+                onClick={() => toggleGroup(group.id)}
+                className="w-full px-2 py-1 flex items-center justify-between text-left rounded-md hover:bg-elevated/50 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 group/hdr"
+              >
+                <span className="inline-flex items-center space-x-1.5 min-w-0">
+                  <ChevronDown
+                    className={`w-3 h-3 text-muted flex-shrink-0 transition-transform duration-150 ${
+                      isCollapsed ? '-rotate-90' : ''
+                    }`}
+                  />
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-secondary group-hover/hdr:text-ink truncate">
+                    {group.label}
+                  </span>
+                </span>
+                <span className="text-[10px] font-medium text-muted tabular-nums flex-shrink-0">
+                  {group.items.length}
+                </span>
+              </button>
+
+              {!isCollapsed && (
+                <div className="mt-1 space-y-0.5 border-t border-line-subtle/60 pt-1">
+                  {group.items.map((meeting) => (
+                    <MeetingRow
+                      key={meeting.id}
+                      meeting={meeting}
+                      isSelected={activeMeetingId === meeting.id}
+                      onSelect={(m) => {
+                        onSelectMeeting(m);
+                        setIsLibraryModalOpen(false);
+                      }}
+                      onRequestDelete={handleDeleteClick}
+                      comfortable={comfortable}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <>
-      <div className="glass-panel rounded-3xl p-5 sm:p-6 border border-obsidian-700 flex flex-col shadow-sm">
-        {/* Header */}
-        <div className="flex items-center justify-between pb-4 border-b border-obsidian-700">
-          <div className="flex items-center space-x-2.5">
-            <div className="p-1.5 rounded-xl bg-indigo-500/15 text-indigo-400 border border-indigo-500/25">
-              <History className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-slate-100">
-                Meeting History
-                {pagination?.total > 0 && (
-                  <span className="ml-2 text-[11px] font-medium text-slate-400">
-                    ({pagination.total})
-                  </span>
-                )}
-              </h3>
-              <p className="text-[11px] text-slate-400">Past discussions & records</p>
+      <div className="flex-1 min-h-0 flex flex-col">
+        {/* Pinned Library Header & Compact Toolbar */}
+        <div className="px-3 pt-2.5 pb-2 space-y-2 border-b border-line-subtle flex-shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-secondary truncate">
+              Meeting History
+              {pagination?.total > 0 && (
+                <span className="ml-1.5 font-medium text-muted tabular-nums">
+                  ({pagination.total})
+                </span>
+              )}
+            </h3>
+
+            <div className="flex items-center space-x-1 flex-shrink-0">
+              {meetings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsLibraryModalOpen(true)}
+                  aria-label="View All Meetings"
+                  title="Expand Meeting Library"
+                  className="px-1.5 py-0.5 rounded text-[11px] font-medium text-secondary hover:text-ink hover:bg-elevated transition-colors duration-150 inline-flex items-center space-x-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>View all</span>
+                </button>
+              )}
+
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  disabled={isLoading}
+                  aria-label="Sync meeting list"
+                  className="p-1 rounded-md text-secondary hover:text-ink hover:bg-elevated transition-colors duration-150 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                  title="Sync meeting list"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-accent' : ''}`} />
+                </button>
+              )}
             </div>
           </div>
 
-          {onRefresh && (
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={isLoading}
-              aria-label="Sync meeting list"
-              className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-obsidian-800 border border-transparent hover:border-obsidian-700 transition-all disabled:opacity-50"
-              title="Sync meeting list"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-indigo-400' : ''}`} />
-            </button>
-          )}
+          {/* Search & Filters */}
+          <div className="space-y-1.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                aria-label="Search meeting history"
+                placeholder="Search loaded meetings..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full h-7 bg-input border border-line rounded-md pl-7 pr-7 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent transition-colors"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear meeting search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-secondary hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 rounded"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              ) : (
+                <kbd
+                  aria-hidden="true"
+                  className="hidden sm:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 px-1 text-[10px] font-mono text-muted border border-line-subtle rounded bg-surface pointer-events-none"
+                >
+                  /
+                </kbd>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Filter by processing status"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="flex-1 min-w-0 h-7 bg-input border border-line rounded-md px-2 text-[11px] text-body focus:outline-none focus:border-accent"
+              >
+                <option value="all">All statuses</option>
+                <option value="summary_ready">Summary Ready</option>
+                <option value="transcribed">Transcribed</option>
+                <option value="uploaded">Uploaded</option>
+                <option value="failed">Failed</option>
+              </select>
+
+              <select
+                aria-label="Sort loaded meetings"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value)}
+                className="w-24 flex-shrink-0 h-7 bg-input border border-line rounded-md px-1.5 text-[11px] text-body focus:outline-none focus:border-accent"
+              >
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                {recentMeetings.length > 0 && <option value="recent">Recent</option>}
+              </select>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={clearLibraryFilters}
+                  aria-label="Reset meeting history filters"
+                  title="Clear search & filters"
+                  className="h-7 px-1.5 rounded-md bg-elevated hover:bg-subtle border border-line text-secondary hover:text-ink transition-colors flex-shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            {hasActiveFilters && pagination?.pages > 1 && (
+              <p className="text-[10px] text-muted leading-tight">
+                Filtering {meetings.length} loaded meetings (page {pagination.page} of {pagination.pages})
+              </p>
+            )}
+          </div>
         </div>
 
-        {/* Inline error with retry */}
+        {/* Inline error with retry (preserves existing loaded records) */}
         {error && (
           <div
             role="alert"
-            className="mt-3 p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between gap-2"
+            className="mx-3 mt-2 p-2.5 rounded-lg bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex items-center justify-between gap-2 flex-shrink-0"
           >
-            <div className="flex items-center space-x-2 min-w-0">
-              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+            <div className="flex items-center space-x-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
               <span className="truncate">{error}</span>
             </div>
             {onRefresh && (
               <button
                 type="button"
                 onClick={onRefresh}
-                className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[11px] font-medium flex-shrink-0"
+                className="px-2 py-0.5 rounded bg-status-danger/15 hover:bg-status-danger/25 border border-status-danger/35 text-status-danger text-[11px] font-medium flex-shrink-0 transition-colors"
               >
                 Retry
               </button>
@@ -121,133 +551,34 @@ export default function MeetingHistory({
           </div>
         )}
 
-        {/* List Content */}
-        <div className="mt-3.5 flex-1 overflow-y-auto space-y-2.5 max-h-[520px] p-1">
-          {isLoading && meetings.length === 0 ? (
-            <div className="text-center py-12 px-4 flex flex-col items-center space-y-2.5">
-              <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
-              <p className="text-xs font-medium text-slate-300">Loading meeting history...</p>
-            </div>
-          ) : meetings.length === 0 ? (
-            <div className="text-center py-12 px-4 flex flex-col items-center">
-              <div className="w-12 h-12 rounded-2xl bg-obsidian-850 flex items-center justify-center text-slate-500 border border-obsidian-700 mb-3">
-                <Inbox className="w-6 h-6 text-slate-500" />
-              </div>
-              <p className="text-xs font-semibold text-slate-300">No meeting recordings yet</p>
-              <p className="text-[11px] text-slate-400 mt-1 max-w-[200px] leading-relaxed">
-                Upload your first conversation to see structured notes and action items here.
-              </p>
-            </div>
-          ) : (
-            meetings.map((meeting) => {
-              const isSelected = activeMeetingId === meeting.id;
-              const hasSummary = meeting.has_summary ?? Boolean(meeting.summary);
-              const hasTranscript = meeting.has_transcript ?? Boolean(meeting.transcript);
-              return (
-                <div
-                  key={meeting.id}
-                  className={`relative rounded-2xl border transition-all group ${
-                    isSelected
-                      ? 'bg-gradient-to-br from-indigo-950/50 via-obsidian-850 to-obsidian-850 border-indigo-500/60 ring-1 ring-indigo-500/40 shadow-lg shadow-indigo-950/50'
-                      : 'bg-obsidian-900/60 border-obsidian-700 hover:bg-obsidian-850 hover:border-obsidian-600'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectMeeting(meeting)}
-                    aria-current={isSelected ? 'true' : undefined}
-                    className="w-full p-3.5 pr-10 text-left flex flex-col justify-between space-y-2 select-none rounded-2xl focus:outline-none focus:ring-2 focus:ring-indigo-500/60"
-                  >
-                    <div className="truncate min-w-0 w-full">
-                      <p className="text-xs font-semibold text-slate-200 truncate group-hover:text-indigo-300 transition-colors">
-                        {meeting.filename}
-                      </p>
-                      <span className="text-[10px] text-slate-400 flex items-center space-x-1.5 mt-1 font-medium">
-                        <Clock className="w-3 h-3 text-indigo-400/80 flex-shrink-0" />
-                        <span className="truncate">{formatIST(meeting.created_at)}</span>
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 w-full gap-2">
-                      <div className="flex items-center flex-wrap gap-1.5">
-                        <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-medium flex items-center space-x-1 ${
-                          hasSummary
-                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                            : hasTranscript
-                            ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
-                            : meeting.status === 'failed'
-                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                            : 'bg-obsidian-800 text-slate-400 border border-obsidian-700'
-                        }`}>
-                          {hasSummary ? (
-                            <>
-                              <Sparkles className="w-2.5 h-2.5 text-amber-400" />
-                              <span>Summary Ready</span>
-                            </>
-                          ) : hasTranscript ? (
-                            <>
-                              <AudioLines className="w-2.5 h-2.5 text-indigo-400" />
-                              <span>Transcribed</span>
-                            </>
-                          ) : meeting.status === 'failed' ? (
-                            <span>Failed</span>
-                          ) : (
-                            <span>Uploaded</span>
-                          )}
-                        </span>
-
-                        {meeting.task_insights && meeting.task_insights.total > 0 && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-obsidian-850 border border-obsidian-700 text-slate-300 font-medium">
-                            {meeting.task_insights.completed}/{meeting.task_insights.total} tasks ({meeting.task_insights.completion_percentage}%)
-                          </span>
-                        )}
-
-                        {meeting.task_insights && meeting.task_insights.overdue > 0 && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-300 font-medium">
-                            {meeting.task_insights.overdue} overdue
-                          </span>
-                        )}
-                      </div>
-
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:translate-x-0.5 group-hover:text-indigo-300 transition-all flex-shrink-0" />
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={(e) => handleDeleteClick(e, meeting)}
-                    aria-label={`Delete ${meeting.filename}`}
-                    title="Delete meeting recording"
-                    className="absolute top-3 right-3 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 p-1.5 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 rounded-lg transition-all focus:outline-none focus:ring-2 focus:ring-rose-500/60"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })
-          )}
+        {/* Single Predictable Scroll Owner */}
+        <div
+          className="flex-1 min-h-0 overflow-y-auto px-2 py-2"
+          style={{ scrollbarGutter: 'stable' }}
+        >
+          {renderLibrarySections(false)}
         </div>
 
-        {/* Pagination Controls */}
+        {/* Pinned Pagination Controls */}
         {showPagination && (
           <nav
             aria-label="Meeting history pagination"
-            className="mt-3 pt-3 border-t border-obsidian-800 flex items-center justify-between text-xs"
+            className="px-3 py-2 border-t border-line-subtle flex items-center justify-between text-xs flex-shrink-0"
           >
             <button
               type="button"
               onClick={() => onPageChange(pagination.page - 1)}
               disabled={!pagination.has_prev || isLoading}
               aria-label="Previous meetings page"
-              className="px-2.5 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+              className="px-2 py-1 rounded-md bg-surface hover:bg-elevated border border-line text-ink disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
               <span>Prev</span>
             </button>
 
-            <span className="text-[11px] font-medium text-slate-400">
-              Page <strong className="text-slate-200">{pagination.page}</strong> of{' '}
-              <strong className="text-slate-200">{pagination.pages}</strong>
+            <span className="text-[11px] font-medium text-secondary tabular-nums">
+              Page <strong className="text-ink">{pagination.page}</strong> of{' '}
+              <strong className="text-ink">{pagination.pages}</strong>
             </span>
 
             <button
@@ -255,7 +586,7 @@ export default function MeetingHistory({
               onClick={() => onPageChange(pagination.page + 1)}
               disabled={!pagination.has_next || isLoading}
               aria-label="Next meetings page"
-              className="px-2.5 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+              className="px-2 py-1 rounded-md bg-surface hover:bg-elevated border border-line text-ink disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               <span>Next</span>
               <ChevronRight className="w-3.5 h-3.5" />
@@ -264,66 +595,187 @@ export default function MeetingHistory({
         )}
       </div>
 
-      {/* Custom Styled Delete Confirmation Modal */}
+      {/* Expanded View All Meetings Library Modal */}
+      {isLibraryModalOpen && (
+        <div
+          onClick={() => setIsLibraryModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-overlay/75 animate-fade-in"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="library-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            className="surface-elevated rounded-xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-line-subtle flex items-center justify-between gap-3 flex-shrink-0">
+              <div>
+                <h3 id="library-modal-title" className="text-base font-semibold text-ink tracking-tight">
+                  Meeting Library
+                  {pagination?.total > 0 && (
+                    <span className="ml-2 text-xs font-medium text-muted tabular-nums">
+                      ({pagination.total} total)
+                    </span>
+                  )}
+                </h3>
+                <p className="text-xs text-secondary mt-0.5">
+                  Browse, filter, and open recordings grouped by Asia/Kolkata date
+                </p>
+              </div>
+              <button
+                ref={libraryCloseButtonRef}
+                type="button"
+                onClick={() => setIsLibraryModalOpen(false)}
+                aria-label="Close meeting library modal"
+                className="p-1.5 rounded-lg text-secondary hover:text-ink hover:bg-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b border-line-subtle bg-sidebar/50 flex flex-wrap items-center gap-2 flex-shrink-0">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  aria-label="Search meetings in library"
+                  placeholder="Search filenames on current page..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full h-8 bg-input border border-line rounded-lg pl-8 pr-8 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondary hover:text-ink"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <select
+                aria-label="Library status filter"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
+              >
+                <option value="all">All statuses</option>
+                <option value="summary_ready">Summary Ready</option>
+                <option value="transcribed">Transcribed</option>
+                <option value="uploaded">Uploaded</option>
+                <option value="failed">Failed</option>
+              </select>
+
+              <select
+                aria-label="Library sort order"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value)}
+                className="h-8 bg-input border border-line rounded-lg px-2.5 text-xs text-body focus:outline-none focus:border-accent"
+              >
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                {recentMeetings.length > 0 && <option value="recent">Recently Opened</option>}
+              </select>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4" style={{ scrollbarGutter: 'stable' }}>
+              {renderLibrarySections(true)}
+            </div>
+
+            {showPagination && (
+              <div className="px-5 py-3 border-t border-line-subtle flex items-center justify-between text-xs flex-shrink-0">
+                <span className="text-secondary tabular-nums">
+                  Page <strong className="text-ink">{pagination.page}</strong> of{' '}
+                  <strong className="text-ink">{pagination.pages}</strong>
+                </span>
+                <div className="flex items-center space-x-2">
+                  <button
+                    type="button"
+                    onClick={() => onPageChange(pagination.page - 1)}
+                    disabled={!pagination.has_prev || isLoading}
+                    className="px-2.5 py-1 rounded-md bg-surface hover:bg-elevated border border-line text-ink disabled:opacity-40 inline-flex items-center space-x-1"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Prev</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPageChange(pagination.page + 1)}
+                    disabled={!pagination.has_next || isLoading}
+                    className="px-2.5 py-1 rounded-md bg-surface hover:bg-elevated border border-line text-ink disabled:opacity-40 inline-flex items-center space-x-1"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
       {deleteTargetMeeting && (
         <div
           onClick={handleCancelDelete}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-obsidian-950/80 backdrop-blur-sm animate-fade-in"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-overlay/75 animate-fade-in"
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="delete-modal-title"
             onClick={(e) => e.stopPropagation()}
-            className="glass-panel-glow rounded-3xl p-6 sm:p-7 max-w-md w-full border border-indigo-500/40 shadow-2xl shadow-obsidian-950 space-y-5"
+            className="surface-elevated rounded-xl p-6 max-w-md w-full space-y-5"
           >
-            <div className="flex items-start justify-between">
-              <div className="flex items-center space-x-3.5">
-                <div className="w-11 h-11 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 shadow-inner">
-                  <AlertTriangle className="w-5 h-5" />
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center space-x-3">
+                <div className="w-9 h-9 rounded-lg bg-status-dangerBg border border-status-danger/35 flex items-center justify-center text-status-danger flex-shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 id="delete-modal-title" className="text-base font-bold text-white tracking-tight">
+                  <h3 id="delete-modal-title" className="text-base font-semibold text-ink tracking-tight">
                     Delete Meeting Recording?
                   </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">This action cannot be undone.</p>
+                  <p className="text-xs text-secondary mt-0.5">This action cannot be undone.</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={handleCancelDelete}
                 aria-label="Close confirmation modal"
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-obsidian-800 transition-colors"
+                className="p-1 rounded-lg text-secondary hover:text-ink hover:bg-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-3.5 rounded-2xl bg-obsidian-900/80 border border-obsidian-700 text-xs text-slate-300 leading-relaxed">
-              <p className="font-semibold text-slate-200 truncate mb-1">
+            <div className="p-3.5 rounded-lg bg-canvas border border-line-subtle text-xs text-secondary leading-relaxed">
+              <p className="font-medium text-ink truncate mb-1">
                 {deleteTargetMeeting.filename}
               </p>
-              <p className="text-slate-400">
+              <p>
                 Are you sure you want to delete this meeting? The audio file, transcript, and generated summary will be permanently removed.
               </p>
             </div>
 
-            <div className="flex items-center justify-end space-x-3 pt-1">
+            <div className="flex items-center justify-end space-x-2.5">
               <button
                 ref={cancelButtonRef}
                 type="button"
                 onClick={handleCancelDelete}
-                className="px-4 py-2.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-800 text-slate-300 hover:text-white border border-obsidian-700 text-xs sm:text-sm font-medium transition-all"
+                className="px-4 py-2 rounded-lg bg-surface hover:bg-elevated text-ink border border-line text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmDelete}
-                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-coral-600 hover:from-rose-500 hover:to-coral-500 text-white text-xs sm:text-sm font-medium shadow-md shadow-rose-600/25 transition-all active:scale-95 flex items-center space-x-1.5"
+                className="px-4 py-2 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-semibold transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-danger/70"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Meeting</span>
+                Delete Recording
               </button>
             </div>
           </div>

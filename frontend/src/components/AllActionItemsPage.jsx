@@ -1,11 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ListChecks,
   Search,
   Check,
-  User,
-  Calendar,
-  Flag,
   Pencil,
   Loader2,
   AlertCircle,
@@ -14,19 +11,20 @@ import {
   ArrowUpRight,
   ChevronLeft,
   ChevronRight,
-  RotateCcw
+  RotateCcw,
+  X
 } from 'lucide-react';
 
 const PRIORITY_STYLES = {
-  high: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-  medium: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  low: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+  high: 'bg-status-danger/10 text-status-danger border-status-danger/25',
+  medium: 'bg-status-warning/10 text-status-warning border-status-warning/25',
+  low: 'bg-accent-secondary/10 text-accent-secondary border-accent-secondary/25',
 };
 
 const DEADLINE_STATUS_BADGES = {
-  overdue: { label: 'Overdue', className: 'bg-rose-500/15 text-rose-300 border-rose-500/30' },
-  due_today: { label: 'Due Today', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
-  upcoming: { label: 'Upcoming', className: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30' },
+  overdue: { label: 'Overdue', className: 'bg-status-danger/10 text-status-danger border-status-danger/25' },
+  due_today: { label: 'Due Today', className: 'bg-status-warning/10 text-status-warning border-status-warning/25' },
+  upcoming: { label: 'Upcoming', className: 'bg-accent-secondary/10 text-accent-secondary border-accent-secondary/25' },
 };
 
 export default function AllActionItemsPage({
@@ -55,6 +53,23 @@ export default function AllActionItemsPage({
   });
   const [feedbackMessage, setFeedbackMessage] = useState(null);
   const [localError, setLocalError] = useState(null);
+  const [searchText, setSearchText] = useState(filters.q || '');
+
+  const searchTimerRef = useRef(null);
+  const latestFiltersRef = useRef(filters);
+  latestFiltersRef.current = filters;
+
+  useEffect(() => {
+    setSearchText(filters.q || '');
+  }, [filters.q]);
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, []);
 
   const hasActiveFilters =
     filters.status !== 'all' ||
@@ -130,24 +145,44 @@ export default function AllActionItemsPage({
 
   const updateFilter = (key, value) => {
     onChangeFilters?.({
-      ...filters,
+      ...latestFiltersRef.current,
       [key]: value,
     });
   };
 
+  const handleSearchChange = (value) => {
+    setSearchText(value);
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+    }
+    searchTimerRef.current = setTimeout(() => {
+      updateFilter('q', value);
+    }, 280);
+  };
+
+  const handleClearSearch = () => {
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+    }
+    setSearchText('');
+    updateFilter('q', '');
+  };
+
   return (
-    <div className="space-y-6 animate-fade-in">
+    <div className="space-y-5 animate-fade-in">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-line-subtle">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight flex items-center space-x-2.5">
-            <ListChecks className="w-6 h-6 text-coral-400" />
-            <span>All Action Items</span>
-            <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+          <div className="flex items-center space-x-2.5 flex-wrap gap-y-1">
+            <ListChecks className="w-5 h-5 text-accent flex-shrink-0" />
+            <h1 className="text-lg sm:text-xl font-semibold text-ink tracking-tight">
+              All Action Items
+            </h1>
+            <span className="text-xs font-medium px-2 py-0.5 rounded-md bg-surface text-body border border-line tabular-nums">
               {displayedMatchCount} of {totalCount}
             </span>
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-400 mt-1">
+          </div>
+          <p className="text-xs text-secondary mt-1">
             Search, filter, complete, and edit deliverables across every recorded meeting
           </p>
         </div>
@@ -157,38 +192,48 @@ export default function AllActionItemsPage({
             type="button"
             onClick={onRefresh}
             disabled={isLoading}
-            className="self-start sm:self-auto px-3.5 py-2 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-xs font-medium text-slate-200 flex items-center space-x-2 transition-all disabled:opacity-50"
+            className="self-start sm:self-auto h-8 px-3 rounded-lg bg-surface hover:bg-elevated border border-line text-xs font-medium text-body hover:text-ink inline-flex items-center space-x-1.5 transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-indigo-400' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-accent' : ''}`} />
             <span>Refresh</span>
           </button>
         )}
       </div>
 
       {/* Search & Filters Card */}
-      <section aria-label="Action item filters" className="glass-panel rounded-3xl p-4 sm:p-5 border border-obsidian-700 space-y-3.5">
+      <section aria-label="Action item filters" className="bg-surface rounded-xl p-4 border border-line space-y-3">
         <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <Search className="w-4 h-4 text-secondary absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="search"
             aria-label="Search task descriptions and meeting titles"
             placeholder="Search task descriptions or meeting titles..."
-            value={filters.q || ''}
-            onChange={(e) => updateFilter('q', e.target.value)}
-            className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl pl-10 pr-4 py-2.5 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+            value={searchText}
+            onChange={(e) => handleSearchChange(e.target.value)}
+            className="w-full bg-input border border-line rounded-lg pl-9 pr-9 py-2 text-xs sm:text-sm text-ink placeholder-muted focus:outline-none focus:border-accent"
           />
+          {searchText && (
+            <button
+              type="button"
+              onClick={handleClearSearch}
+              aria-label="Clear search query"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondary hover:text-ink"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div>
-            <label htmlFor="filter-status" className="block text-[11px] font-medium text-slate-400 mb-1">
+            <label htmlFor="filter-status" className="block text-[11px] font-medium text-secondary mb-1">
               Status
             </label>
             <select
               id="filter-status"
               value={filters.status}
               onChange={(e) => updateFilter('status', e.target.value)}
-              className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-input border border-line rounded-lg px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-accent"
             >
               <option value="all">All Statuses</option>
               <option value="pending">Pending</option>
@@ -197,14 +242,14 @@ export default function AllActionItemsPage({
           </div>
 
           <div>
-            <label htmlFor="filter-priority" className="block text-[11px] font-medium text-slate-400 mb-1">
+            <label htmlFor="filter-priority" className="block text-[11px] font-medium text-secondary mb-1">
               Priority
             </label>
             <select
               id="filter-priority"
               value={filters.priority}
               onChange={(e) => updateFilter('priority', e.target.value)}
-              className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-input border border-line rounded-lg px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-accent"
             >
               <option value="all">All Priorities</option>
               <option value="high">High</option>
@@ -214,14 +259,14 @@ export default function AllActionItemsPage({
           </div>
 
           <div>
-            <label htmlFor="filter-assignee" className="block text-[11px] font-medium text-slate-400 mb-1">
+            <label htmlFor="filter-assignee" className="block text-[11px] font-medium text-secondary mb-1">
               Assignee
             </label>
             <select
               id="filter-assignee"
               value={filters.assignee}
               onChange={(e) => updateFilter('assignee', e.target.value)}
-              className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-input border border-line rounded-lg px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-accent"
             >
               <option value="all">All Assignees</option>
               {assignees.map((name) => (
@@ -233,14 +278,14 @@ export default function AllActionItemsPage({
           </div>
 
           <div>
-            <label htmlFor="filter-deadline" className="block text-[11px] font-medium text-slate-400 mb-1">
+            <label htmlFor="filter-deadline" className="block text-[11px] font-medium text-secondary mb-1">
               Deadline
             </label>
             <select
               id="filter-deadline"
               value={filters.deadline}
               onChange={(e) => updateFilter('deadline', e.target.value)}
-              className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+              className="w-full bg-input border border-line rounded-lg px-2.5 py-2 text-xs text-ink focus:outline-none focus:border-accent"
             >
               <option value="all">All Deadlines</option>
               <option value="overdue">Overdue</option>
@@ -254,8 +299,11 @@ export default function AllActionItemsPage({
           <div className="flex justify-end">
             <button
               type="button"
-              onClick={onResetFilters}
-              className="text-xs text-indigo-300 hover:text-indigo-200 inline-flex items-center space-x-1"
+              onClick={() => {
+                setSearchText('');
+                onResetFilters();
+              }}
+              className="text-xs text-accent hover:text-accent-hover inline-flex items-center space-x-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 rounded px-1"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Clear Filters</span>
@@ -266,16 +314,16 @@ export default function AllActionItemsPage({
 
       {/* Feedback & Errors */}
       {(error || localError) && (
-        <div role="alert" className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center justify-between gap-3">
+        <div role="alert" className="px-3.5 py-2.5 rounded-xl bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex items-center justify-between gap-3">
           <div className="flex items-center space-x-2">
-            <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
             <span>{localError || error}</span>
           </div>
           {error && onRefresh && (
             <button
               type="button"
               onClick={onRefresh}
-              className="px-3 py-1 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium inline-flex items-center space-x-1 flex-shrink-0"
+              className="px-2.5 py-1 rounded-lg bg-status-danger/15 hover:bg-status-danger/25 border border-status-danger/35 text-status-danger text-xs font-medium inline-flex items-center space-x-1 flex-shrink-0"
             >
               <RefreshCw className="w-3 h-3" />
               <span>Retry</span>
@@ -285,32 +333,32 @@ export default function AllActionItemsPage({
       )}
 
       {feedbackMessage && (
-        <div role="status" className="p-3 rounded-2xl bg-emerald-950/35 border border-emerald-500/35 text-emerald-200 text-xs flex items-center space-x-2 animate-fade-in">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+        <div role="status" className="px-3.5 py-2.5 rounded-xl bg-surface border border-status-success/40 text-status-success text-xs flex items-center space-x-2 animate-fade-in">
+          <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
           <span>{feedbackMessage}</span>
         </div>
       )}
 
       {/* Action Items List */}
       {isLoading && items.length === 0 ? (
-        <div className="glass-panel rounded-3xl p-12 border border-obsidian-700 text-center flex flex-col items-center space-y-3">
-          <Loader2 className="w-7 h-7 text-indigo-400 animate-spin" />
-          <p className="text-xs sm:text-sm text-slate-300">Loading action items...</p>
+        <div className="bg-surface rounded-xl p-10 border border-line text-center flex flex-col items-center space-y-2.5">
+          <Loader2 className="w-6 h-6 text-accent animate-spin" />
+          <p className="text-xs sm:text-sm text-secondary">Loading action items...</p>
         </div>
       ) : items.length === 0 ? (
-        <div className="glass-panel rounded-3xl p-10 border border-obsidian-700 text-center space-y-2">
-          <CheckCircle2 className="w-8 h-8 text-indigo-400/50 mx-auto" />
-          <h2 className="text-sm font-semibold text-slate-200">
+        <div className="bg-surface rounded-xl p-10 border border-line text-center space-y-2">
+          <CheckCircle2 className="w-7 h-7 text-accent/60 mx-auto" />
+          <h2 className="text-sm font-semibold text-ink">
             {totalCount === 0 ? 'No action items recorded yet' : 'No matching action items found'}
           </h2>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-secondary">
             {totalCount === 0
               ? 'Summarize a meeting to extract and manage action items here.'
               : 'Try clearing or adjusting your search query and filters.'}
           </p>
         </div>
       ) : (
-        <div className={`space-y-3 transition-opacity ${isLoading ? 'opacity-70' : 'opacity-100'}`}>
+        <div className={`bg-surface rounded-xl border border-line divide-y divide-line-subtle overflow-hidden transition-opacity ${isLoading ? 'opacity-70' : 'opacity-100'}`}>
           {items.map((item) => {
             const isSaving = Boolean(pendingIds[item.id]);
             const isEditing = editingId === item.id;
@@ -321,9 +369,9 @@ export default function AllActionItemsPage({
                 <form
                   key={`${item.meeting_id}-${item.id}`}
                   onSubmit={(e) => handleSaveEdit(e, item)}
-                  className="glass-panel rounded-2xl p-4 border border-indigo-500/50 space-y-3"
+                  className="p-4 bg-canvas/60 space-y-3"
                 >
-                  <div className="text-[11px] text-indigo-300 font-medium">
+                  <div className="text-[11px] text-accent font-medium truncate">
                     Editing task from <span className="font-semibold">{item.meeting_title}</span>
                   </div>
                   <input
@@ -332,7 +380,7 @@ export default function AllActionItemsPage({
                     aria-label="Edit task description"
                     value={editForm.description}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, description: e.target.value }))}
-                    className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                    className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs sm:text-sm text-ink focus:outline-none focus:border-accent"
                   />
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <input
@@ -340,13 +388,13 @@ export default function AllActionItemsPage({
                       aria-label="Edit assignee"
                       value={editForm.assignee}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, assignee: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     />
                     <select
                       aria-label="Edit priority"
                       value={editForm.priority}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, priority: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     >
                       <option value="high">High</option>
                       <option value="medium">Medium</option>
@@ -357,21 +405,21 @@ export default function AllActionItemsPage({
                       aria-label="Edit deadline"
                       value={editForm.deadline}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, deadline: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     />
                   </div>
                   <div className="flex justify-end space-x-2">
                     <button
                       type="button"
                       onClick={() => setEditingId(null)}
-                      className="px-3 py-1.5 rounded-xl bg-obsidian-850 border border-obsidian-700 text-xs text-slate-300"
+                      className="px-3 py-1.5 rounded-lg bg-surface border border-line text-xs text-secondary hover:text-ink"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={isSaving}
-                      className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center space-x-1.5 disabled:opacity-50"
+                      className="px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold inline-flex items-center space-x-1.5 disabled:opacity-50"
                     >
                       {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                       <span>Save Changes</span>
@@ -384,13 +432,11 @@ export default function AllActionItemsPage({
             return (
               <div
                 key={`${item.meeting_id}-${item.id}`}
-                className={`glass-panel rounded-2xl p-4 border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                  item.is_completed
-                    ? 'border-obsidian-700/70 bg-obsidian-900/40'
-                    : 'border-obsidian-700 hover:border-indigo-500/40'
+                className={`p-3.5 sm:px-4 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  item.is_completed ? 'bg-canvas/40 opacity-75' : 'hover:bg-elevated/40'
                 }`}
               >
-                <div className="flex items-start space-x-3.5 flex-1 min-w-0">
+                <div className="flex items-start space-x-3 flex-1 min-w-0">
                   <button
                     type="button"
                     role="checkbox"
@@ -398,67 +444,59 @@ export default function AllActionItemsPage({
                     aria-label={`Mark "${item.description}" as ${item.is_completed ? 'pending' : 'completed'}`}
                     disabled={isSaving}
                     onClick={() => handleToggle(item)}
-                    className={`mt-0.5 flex-shrink-0 w-5 h-5 rounded-lg flex items-center justify-center border transition-all focus:outline-none focus:ring-2 focus:ring-indigo-500/60 ${
+                    className={`mt-0.5 flex-shrink-0 w-[18px] h-[18px] rounded-[5px] flex items-center justify-center border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                       item.is_completed
-                        ? 'bg-gradient-to-tr from-indigo-600 to-violet-600 border-indigo-500 text-white'
-                        : 'border-obsidian-600 bg-obsidian-950 hover:border-indigo-400'
+                        ? 'bg-accent border-accent text-accent-contrast'
+                        : 'border-line-strong bg-canvas hover:border-accent/60'
                     }`}
                   >
                     {isSaving ? (
-                      <Loader2 className="w-3 h-3 animate-spin text-indigo-300" />
+                      <Loader2 className="w-3 h-3 animate-spin text-accent" />
                     ) : (
-                      item.is_completed && <Check className="w-3.5 h-3.5 stroke-[3]" />
+                      item.is_completed && <Check className="w-3 h-3 stroke-[3]" />
                     )}
                   </button>
 
-                  <div className="space-y-2 flex-1 min-w-0">
-                    <p className={`text-xs sm:text-sm font-medium leading-relaxed ${
-                      item.is_completed ? 'line-through text-slate-400' : 'text-slate-100'
+                  <div className="space-y-1.5 flex-1 min-w-0">
+                    <p className={`text-xs sm:text-sm font-medium leading-5 max-w-3xl break-words ${
+                      item.is_completed ? 'line-through text-secondary' : 'text-ink'
                     }`}>
                       {item.description}
                     </p>
 
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] text-secondary">
                       {onOpenMeeting ? (
                         <button
                           type="button"
                           onClick={() => onOpenMeeting(item.meeting_id)}
-                          className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-obsidian-850 hover:bg-obsidian-800 border border-obsidian-700 text-indigo-300"
+                          className="inline-flex items-center space-x-1 text-accent hover:underline font-medium max-w-[200px]"
                         >
-                          <span className="truncate max-w-[180px]">{item.meeting_title}</span>
+                          <span className="truncate">{item.meeting_title}</span>
                           <ArrowUpRight className="w-3 h-3 flex-shrink-0" />
                         </button>
                       ) : (
-                        <span className="px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                          {item.meeting_title}
-                        </span>
+                        <span className="truncate max-w-[200px] text-body">{item.meeting_title}</span>
                       )}
 
-                      <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                        <User className="w-3 h-3 text-indigo-400" />
-                        <span>{item.assignee}</span>
+                      <span>•</span>
+                      <span><strong className="font-medium text-body">{item.assignee}</strong></span>
+
+                      <span className={`px-1.5 py-0.5 rounded border capitalize font-medium ${PRIORITY_STYLES[item.priority] || PRIORITY_STYLES.medium}`}>
+                        {item.priority}
                       </span>
 
-                      <span className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-md border capitalize font-medium ${PRIORITY_STYLES[item.priority] || PRIORITY_STYLES.medium}`}>
-                        <Flag className="w-3 h-3" />
-                        <span>{item.priority}</span>
-                      </span>
-
-                      <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                        <Calendar className="w-3 h-3 text-coral-400" />
-                        <span>{item.deadline}</span>
-                      </span>
+                      <span>Due: <strong className="font-medium text-body">{item.deadline}</strong></span>
 
                       {deadlineBadge && !item.is_completed && (
-                        <span className={`px-2 py-0.5 rounded-md border font-medium ${deadlineBadge.className}`}>
+                        <span className={`px-1.5 py-0.5 rounded border font-medium ${deadlineBadge.className}`}>
                           {deadlineBadge.label}
                         </span>
                       )}
 
-                      <span className={`px-2 py-0.5 rounded-md border font-medium ${
+                      <span className={`px-1.5 py-0.5 rounded border font-medium ${
                         item.is_completed
-                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : 'bg-obsidian-800 text-slate-300 border-obsidian-700'
+                          ? 'bg-status-success/10 text-status-success border-status-success/25'
+                          : 'bg-canvas text-secondary border-line'
                       }`}>
                         {item.is_completed ? 'Completed' : 'Pending'}
                       </span>
@@ -466,12 +504,12 @@ export default function AllActionItemsPage({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-end space-x-1.5 flex-shrink-0">
+                <div className="flex items-center justify-end flex-shrink-0">
                   <button
                     type="button"
                     onClick={() => startEdit(item)}
                     aria-label={`Edit "${item.description}"`}
-                    className="px-2.5 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 hover:text-indigo-300 text-xs flex items-center space-x-1 transition-colors"
+                    className="h-7 px-2.5 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs inline-flex items-center space-x-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                   >
                     <Pencil className="w-3 h-3" />
                     <span>Edit</span>
@@ -487,11 +525,11 @@ export default function AllActionItemsPage({
       {showPagination && (
         <nav
           aria-label="Action items pagination"
-          className="glass-panel rounded-2xl px-4 py-3 border border-obsidian-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+          className="bg-surface rounded-xl px-4 py-3 border border-line flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
         >
-          <span className="text-slate-400">
-            Showing <strong className="text-slate-200">{items.length}</strong> of{' '}
-            <strong className="text-slate-200">{pagination.total}</strong> matching action items
+          <span className="text-secondary tabular-nums">
+            Showing <strong className="text-ink">{items.length}</strong> of{' '}
+            <strong className="text-ink">{pagination.total}</strong> matching action items
           </span>
 
           <div className="flex items-center space-x-2">
@@ -500,13 +538,13 @@ export default function AllActionItemsPage({
               onClick={() => onPageChange(pagination.page - 1)}
               disabled={!pagination.has_prev || isLoading}
               aria-label="Previous action items page"
-              className="px-3 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+              className="px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-line text-ink disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
               <span>Previous</span>
             </button>
 
-            <span className="px-2 text-slate-300 font-medium">
+            <span className="px-2 text-secondary font-medium tabular-nums">
               Page {pagination.page} of {pagination.pages}
             </span>
 
@@ -515,7 +553,7 @@ export default function AllActionItemsPage({
               onClick={() => onPageChange(pagination.page + 1)}
               disabled={!pagination.has_next || isLoading}
               aria-label="Next action items page"
-              className="px-3 py-1.5 rounded-xl bg-obsidian-900 hover:bg-obsidian-800 border border-obsidian-700 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors"
+              className="px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-line text-ink disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center space-x-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               <span>Next</span>
               <ChevronRight className="w-3.5 h-3.5" />

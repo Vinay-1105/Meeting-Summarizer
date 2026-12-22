@@ -1,24 +1,47 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 
 <head>
   <meta charset="UTF-8" />
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('meetwise_theme');
+        if (mode !== 'light' && mode !== 'dark' && mode !== 'system') {
+          mode = 'system';
+        }
+        var prefersDark =
+          typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-color-scheme: dark)').matches
+            : true;
+        var effective = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
+        var root = document.documentElement;
+        root.classList.toggle('dark', effective === 'dark');
+        root.classList.toggle('light', effective === 'light');
+        root.dataset.theme = effective;
+        root.style.colorScheme = effective;
+      } catch (e) {
+        document.documentElement.classList.add('dark');
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
   <link rel="icon" type="image/svg+xml"
-    href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236366f1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z'/><path d='M19 10v2a7 7 0 0 1-14 0v-2'/><line x1='12' x2='12' y1='19' y2='22'/></svg>" />
+    href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'><rect x='1' y='1' width='26' height='26' rx='7' fill='%23101B20' stroke='%2324343A' stroke-width='1.5'/><rect x='6.5' y='11' width='2.4' height='6' rx='1.2' fill='%2364748B'/><rect x='10.7' y='7' width='2.4' height='14' rx='1.2' fill='%232DD4BF'/><rect x='14.9' y='9.5' width='2.4' height='9' rx='1.2' fill='%23E6EDF0'/><rect x='19.1' y='6.5' width='2.4' height='11' rx='1.2' fill='%232DD4BF'/><circle cx='20.3' cy='20.3' r='1.35' fill='%232DD4BF'/></svg>" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description"
-    content="AI Meeting Assistant - Transcribe audio with Whisper and generate structured action items & key decisions with Groq GPT-OSS 120B" />
-  <title>Meeting Assistant</title>
-  <!-- Google Fonts: Inter -->
+    content="Meetwise — Meetings, made actionable. Transcribe recordings, synthesize structured decisions, and track action items." />
+  <title>Meetwise — Meetings, made actionable.</title>
+  <!-- Google Fonts: Inter & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     rel="stylesheet">
 </head>
 
 <body
-  class="bg-obsidian-950 text-slate-100 font-sans antialiased min-h-screen selection:bg-indigo-500/30 selection:text-indigo-200">
+  class="bg-canvas text-ink font-sans antialiased min-h-screen selection:bg-accent/25 selection:text-ink">
   <div id="root"></div>
   <script type="module" src="/src/main.jsx"></script>
 </body>

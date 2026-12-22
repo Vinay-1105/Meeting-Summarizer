@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { UploadCloud, Music, FileAudio, AlertCircle, Loader2, ArrowRight } from 'lucide-react';
+import { UploadCloud, FileAudio, AlertCircle, Loader2, ArrowRight, X } from 'lucide-react';
 import { API_ENDPOINTS } from '../config';
 import { apiRequest, LONG_REQUEST_TIMEOUT_MS } from '../utils/api';
+import AudioPlayer from './AudioPlayer';
 
 const ALLOWED_EXTENSIONS = ['mp3', 'wav', 'm4a'];
 export const MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024; // 25MB aligned with backend & Groq Whisper limit
@@ -61,6 +62,16 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
     if (validateFile(file)) {
       setSelectedFile(file);
       setAudioUrl(URL.createObjectURL(file));
+    }
+  };
+
+  const handleClearFile = (e) => {
+    e.stopPropagation();
+    setSelectedFile(null);
+    setAudioUrl(null);
+    setError(null);
+    if (inputRef.current) {
+      inputRef.current.value = '';
     }
   };
 
@@ -128,7 +139,7 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
   };
 
   return (
-    <div className="w-full">
+    <div className="w-full space-y-4">
       <div
         role="button"
         tabIndex={0}
@@ -139,10 +150,12 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
         onDrop={handleDrop}
         onClick={() => inputRef.current?.click()}
         onKeyDown={handleDropzoneKeyDown}
-        className={`relative border-2 border-dashed rounded-3xl p-6 sm:p-10 text-center transition-all duration-300 cursor-pointer overflow-hidden focus:outline-none focus:ring-2 focus:ring-indigo-500/60 ${
+        className={`relative border border-dashed rounded-xl px-5 py-7 sm:p-8 text-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
           dragActive
-            ? 'border-coral-500 bg-coral-950/20 shadow-xl shadow-coral-500/10 scale-[1.01]'
-            : 'border-obsidian-700 bg-obsidian-900/60 hover:border-indigo-500/50 hover:bg-obsidian-850/80'
+            ? 'border-accent bg-accent/5'
+            : selectedFile
+            ? 'border-accent/50 bg-canvas/70 hover:border-accent'
+            : 'border-line bg-canvas/50 hover:border-accent/55 hover:bg-elevated/40'
         }`}
       >
         <input
@@ -153,82 +166,80 @@ export default function AudioUploader({ onUploadSuccess, isProcessing }) {
           onChange={(e) => e.target.files?.[0] && handleFileSelect(e.target.files[0])}
         />
 
-        <div className="flex flex-col items-center justify-center space-y-4">
-          <div className={`w-16 h-16 rounded-2xl flex items-center justify-center transition-transform duration-300 ${
+        {selectedFile && !isUploading && (
+          <button
+            type="button"
+            onClick={handleClearFile}
+            aria-label="Remove selected audio file"
+            title="Clear selected file"
+            className="absolute top-3 right-3 p-1.5 rounded-lg text-secondary hover:text-ink hover:bg-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+
+        <div className="flex flex-col items-center justify-center space-y-2.5">
+          <div className={`w-10 h-10 rounded-lg flex items-center justify-center border transition-colors ${
             selectedFile
-              ? 'bg-gradient-to-tr from-indigo-600/30 to-coral-500/30 text-coral-400 border border-coral-500/40 scale-105 shadow-lg shadow-coral-500/15'
-              : 'bg-obsidian-800 text-indigo-400 border border-obsidian-700'
+              ? 'bg-accent/10 text-accent border-accent/35'
+              : 'bg-surface text-secondary border-line'
           }`}>
-            {selectedFile ? <FileAudio className="w-8 h-8" /> : <UploadCloud className="w-8 h-8" />}
+            {selectedFile ? <FileAudio className="w-5 h-5" /> : <UploadCloud className="w-5 h-5" />}
           </div>
 
-          <div className="max-w-md">
-            <h3 className="text-base sm:text-lg font-semibold text-slate-100">
-              {selectedFile ? selectedFile.name : 'Drop your meeting audio recording here'}
+          <div className="max-w-md w-full px-2">
+            <h3 className="text-sm font-semibold text-ink break-words">
+              {selectedFile ? selectedFile.name : 'Select or drop a meeting recording'}
             </h3>
-            <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
+            <p className="text-xs text-secondary mt-1 leading-relaxed">
               {selectedFile
-                ? `${formatFileSize(selectedFile.size)} • ${selectedFile.name.split('.').pop().toUpperCase()} Ready`
-                : 'Click to select or drag a file to extract structured notes and action items'}
+                ? `${formatFileSize(selectedFile.size)} · ${selectedFile.name.split('.').pop().toUpperCase()} ready for upload (click to replace)`
+                : 'Choose an audio file from your computer or drag it directly here'}
             </p>
           </div>
 
-          <div className="flex flex-wrap justify-center gap-2 pt-1">
-            {['MP3', 'WAV', 'M4A'].map((fmt) => (
-              <span
-                key={fmt}
-                className="px-2.5 py-1 text-[11px] font-medium tracking-wide rounded-lg bg-obsidian-800 text-indigo-300 border border-obsidian-700"
-              >
-                .{fmt.toLowerCase()}
-              </span>
-            ))}
-            <span className="px-2.5 py-1 text-[11px] font-medium tracking-wide rounded-lg bg-obsidian-800/60 text-slate-400 border border-obsidian-700">
-              Max 25MB
-            </span>
-          </div>
+          <p className="text-[11px] text-muted pt-1 font-mono">
+            Supported: .mp3 · .wav · .m4a · Max 25MB
+          </p>
         </div>
       </div>
 
-      {/* Audio playback preview */}
+      {/* Custom Audio Preview */}
       {audioUrl && (
-        <div className="mt-4 p-4 rounded-2xl bg-obsidian-900/90 border border-obsidian-700 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-sm">
-          <div className="flex items-center space-x-3 w-full sm:w-auto">
-            <div className="p-2.5 rounded-xl bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
-              <Music className="w-4 h-4" />
-            </div>
-            <div className="truncate text-left min-w-0">
-              <p className="text-xs font-semibold text-slate-200 truncate max-w-xs">
-                {selectedFile?.name}
-              </p>
-              <p className="text-[11px] text-slate-400">Audio playback preview ready</p>
-            </div>
-          </div>
-          <audio
-            controls
-            src={audioUrl}
-            className="w-full sm:w-64 h-8 text-xs accent-indigo-500"
-          />
-        </div>
+        <AudioPlayer
+          src={audioUrl}
+          compact
+          label={selectedFile?.name || 'Audio preview'}
+          subtitle="Local preview ready"
+        />
       )}
 
       {/* Error alert */}
       {error && (
-        <div role="alert" className="mt-4 p-3.5 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-start space-x-2.5">
+        <div role="alert" className="px-3.5 py-2.5 rounded-xl bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex items-start space-x-2">
           <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
           <span>{error}</span>
         </div>
       )}
 
       {/* Action button */}
-      <div className="mt-5 flex justify-end">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+        <p className="text-xs text-muted">
+          {!selectedFile
+            ? 'Select an audio file to continue'
+            : isUploading
+            ? 'Uploading audio to workspace...'
+            : 'Audio validated and ready for transcription'}
+        </p>
+
         <button
           type="button"
           onClick={handleUpload}
           disabled={!selectedFile || isUploading || isProcessing}
-          className={`w-full sm:w-auto px-6 py-3 rounded-xl font-medium text-sm flex items-center justify-center space-x-2 transition-all shadow-lg ${
+          className={`w-full sm:w-auto h-9 px-4 rounded-lg font-semibold text-xs sm:text-sm inline-flex items-center justify-center space-x-2 transition-all duration-150 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
             !selectedFile || isUploading || isProcessing
-              ? 'bg-obsidian-800 text-slate-500 cursor-not-allowed border border-obsidian-700'
-              : 'bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white shadow-indigo-500/20 hover:shadow-indigo-500/35 active:scale-[0.98]'
+              ? 'bg-elevated text-muted cursor-not-allowed border border-line'
+              : 'bg-accent hover:bg-accent-hover text-accent-contrast'
           }`}
         >
           {isUploading ? (

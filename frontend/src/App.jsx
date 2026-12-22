@@ -8,6 +8,7 @@ import MeetingHistory from './components/MeetingHistory';
 import FollowUpEmailModal from './components/FollowUpEmailModal';
 import AnalyticsDashboard from './components/AnalyticsDashboard';
 import AllActionItemsPage from './components/AllActionItemsPage';
+import ThemeSelector from './components/ThemeSelector';
 import {
   Sparkles,
   Mic,
@@ -16,15 +17,44 @@ import {
   AlertCircle,
   CheckCircle2,
   Loader2,
-  Wand2,
   RotateCcw,
   ArrowLeft,
-  X
+  X,
+  History
 } from 'lucide-react';
 import { API_ENDPOINTS } from './config';
 import { apiDownload, apiRequest, LONG_REQUEST_TIMEOUT_MS, triggerBlobDownload } from './utils/api';
+import {
+  getStoredThemePreference,
+  saveThemePreference,
+  getSystemPrefersDark,
+  resolveEffectiveTheme,
+  applyThemeToDocument,
+  subscribeSystemThemeChange,
+} from './utils/theme';
 
 const COLD_START_NOTICE_DELAY_MS = 5000;
+const RECENT_MEETINGS_STORAGE_KEY = 'meetwise_recent_ids';
+
+function loadStoredRecentIds() {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage?.getItem(RECENT_MEETINGS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => Number.isInteger(id)).slice(0, 5) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistRecentIds(ids) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.setItem(RECENT_MEETINGS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota/privacy failures
+  }
+}
 
 export default function App() {
   const [activeMeeting, setActiveMeeting] = useState(null);
@@ -35,6 +65,8 @@ export default function App() {
   const [step, setStep] = useState(1);
   const [activeTab, setActiveTab] = useState('summary'); // 'summary' | 'action_items' | 'transcript'
   const [activeView, setActiveView] = useState('workspace'); // 'workspace' | 'analytics' | 'action_items'
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [selectedSummaryType, setSelectedSummaryType] = useState('executive');
   const [historyPage, setHistoryPage] = useState(1);
   const [historyPagination, setHistoryPagination] = useState({
@@ -84,8 +116,14 @@ export default function App() {
   const [isGlobalItemsLoading, setIsGlobalItemsLoading] = useState(false);
   const [globalItemsError, setGlobalItemsError] = useState(null);
   const [showColdStartNotice, setShowColdStartNotice] = useState(false);
+  const [themeMode, setThemeMode] = useState(() => getStoredThemePreference());
+  const [systemPrefersDark, setSystemPrefersDark] = useState(() => getSystemPrefersDark());
+  const [recentlyOpenedIds, setRecentlyOpenedIds] = useState(() => loadStoredRecentIds());
+
+  const effectiveTheme = resolveEffectiveTheme(themeMode, systemPrefersDark);
 
   const isMountedRef = useRef(true);
+  const historySearchInputRef = useRef(null);
   const detailRequestIdRef = useRef(0);
   const globalItemsRequestIdRef = useRef(0);
   const historyAbortRef = useRef(null);
@@ -94,6 +132,21 @@ export default function App() {
   const globalItemsAbortRef = useRef(null);
   const transcribeInFlightRef = useRef(false);
   const summarizeInFlightRef = useRef(false);
+
+  useEffect(() => {
+    applyThemeToDocument(effectiveTheme);
+  }, [effectiveTheme]);
+
+  useEffect(() => {
+    return subscribeSystemThemeChange((prefersDark) => {
+      setSystemPrefersDark(prefersDark);
+    });
+  }, []);
+
+  const handleChangeTheme = useCallback((nextMode) => {
+    setThemeMode(nextMode);
+    saveThemePreference(nextMode);
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -444,6 +497,11 @@ export default function App() {
     const previousStep = step;
 
     setMeetings((prev) => prev.filter((m) => m.id !== id));
+    setRecentlyOpenedIds((prev) => {
+      const next = prev.filter((recentId) => recentId !== id);
+      persistRecentIds(next);
+      return next;
+    });
     if (activeMeeting?.id === id) {
       setActiveMeeting(null);
       setStep(1);
@@ -751,7 +809,13 @@ export default function App() {
 
     const reqId = ++detailRequestIdRef.current;
     const hasSummary = meeting.has_summary ?? Boolean(meeting.summary);
+    setRecentlyOpenedIds((prev) => {
+      const next = [meeting.id, ...prev.filter((id) => id !== meeting.id)].slice(0, 5);
+      persistRecentIds(next);
+      return next;
+    });
     setActiveView('workspace');
+    setIsMobileNavOpen(false);
     setActiveMeeting(meeting);
     setSelectedSummaryType(meeting.summary_type || 'executive');
     setErrorMessage(null);
@@ -808,11 +872,12 @@ export default function App() {
     handleSelectHistoryMeeting(existing, targetTab);
   };
 
-  const handleReset = () => {
+  const handleReset = useCallback(() => {
     detailAbortRef.current?.abort();
     detailRequestIdRef.current += 1;
     setIsMeetingLoading(false);
     setActiveView('workspace');
+    setIsMobileNavOpen(false);
     setActiveMeeting(null);
     setSelectedSummaryType('executive');
     setErrorMessage(null);
@@ -822,7 +887,44 @@ export default function App() {
     setStep(1);
     setActiveTab('summary');
     setShowSummarySuccess(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEmailModalOpen) return;
+
+      const target = e.target;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        handleReset();
+      } else if (e.key === '/') {
+        e.preventDefault();
+        if (isSidebarCollapsed) {
+          setIsSidebarCollapsed(false);
+        }
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          setIsMobileNavOpen(true);
+        }
+        setTimeout(() => {
+          historySearchInputRef.current?.focus();
+        }, 50);
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [handleReset, isEmailModalOpen, isSidebarCollapsed]);
 
   const handleChangeGlobalFilters = (nextFilters) => {
     setGlobalFilters(nextFilters);
@@ -836,451 +938,508 @@ export default function App() {
 
   const pendingActionItemsCount = totalPendingActionItems;
 
+  const viewTitles = {
+    workspace: 'Workspace',
+    analytics: 'Analytics',
+    action_items: 'All Action Items',
+  };
+
   return (
-    <div className="min-h-screen bg-obsidian-950 text-slate-100 flex flex-col font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
+    <div className="min-h-screen bg-canvas text-ink flex flex-col lg:flex-row font-sans selection:bg-accent/25 selection:text-ink">
       <Navbar
         onReset={handleReset}
         activeView={activeView}
         onNavigateView={setActiveView}
         pendingActionItemsCount={pendingActionItemsCount}
-      />
+        isCollapsed={isSidebarCollapsed}
+        onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
+        isMobileOpen={isMobileNavOpen}
+        onOpenMobile={() => setIsMobileNavOpen(true)}
+        onCloseMobile={() => setIsMobileNavOpen(false)}
+        historyCount={historyPagination.total || meetings.length}
+        themeMode={themeMode}
+        effectiveTheme={effectiveTheme}
+        onChangeTheme={handleChangeTheme}
+      >
+        <MeetingHistory
+          meetings={meetings}
+          onSelectMeeting={handleSelectHistoryMeeting}
+          activeMeetingId={activeMeeting?.id}
+          onDeleteMeeting={handleDeleteMeeting}
+          onRefresh={() => fetchMeetings(historyPage)}
+          isLoading={isHistoryLoading}
+          error={historyError}
+          pagination={historyPagination}
+          onPageChange={(nextPage) => setHistoryPage(nextPage)}
+          recentlyOpenedIds={recentlyOpenedIds}
+          searchInputRef={historySearchInputRef}
+        />
+      </Navbar>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-        {showColdStartNotice && (
-          <div
-            role="status"
-            className="mb-5 p-3.5 rounded-2xl bg-indigo-950/50 border border-indigo-500/35 text-indigo-200 text-xs flex items-center space-x-2.5 animate-fade-in"
-          >
-            <Loader2 className="w-4 h-4 text-indigo-300 animate-spin flex-shrink-0" />
-            <span>The backend may be waking up. This can take up to a minute on the free hosting plan.</span>
-          </div>
-        )}
-
-        {activeView === 'analytics' && (
-          <AnalyticsDashboard
-            analytics={analyticsData}
-            isLoading={isAnalyticsLoading}
-            error={analyticsError}
-            onRefresh={fetchAnalytics}
-            onSelectMeetingById={(meetingId) => handleOpenMeetingById(meetingId)}
-            onGoToUpload={handleReset}
-          />
-        )}
-
-        {activeView === 'action_items' && (
-          <AllActionItemsPage
-            items={globalItemsData.items}
-            totalCount={globalItemsData.total_count}
-            filteredCount={globalItemsData.filtered_count}
-            assignees={globalItemsData.assignees}
-            filters={globalFilters}
-            pagination={globalItemsData.pagination}
-            isLoading={isGlobalItemsLoading}
-            error={globalItemsError}
-            onChangeFilters={handleChangeGlobalFilters}
-            onResetFilters={handleResetGlobalFilters}
-            onPageChange={(nextPage) => setGlobalPage(nextPage)}
-            onRefresh={() => fetchGlobalActionItems(globalFilters, globalPage)}
-            onUpdateActionItem={handleUpdateActionItem}
-            onOpenMeeting={(meetingId) => handleOpenMeetingById(meetingId, 'action_items')}
-          />
-        )}
-
-        {activeView === 'workspace' && (
-          <>
-            {/* Step Indicator */}
-            <div className="mb-6 sm:mb-8 max-w-3xl mx-auto px-2">
-          <div className="flex items-center justify-between relative">
-            <div className="absolute top-1/2 left-0 right-0 h-0.5 bg-obsidian-800 -translate-y-1/2 z-0" />
-
-            {/* Step 1 */}
-            <div className="relative z-10 flex flex-col items-center">
-              <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-xs font-bold border-2 transition-all ${step >= 1
-                ? 'bg-gradient-to-tr from-indigo-600 to-violet-600 border-indigo-400 text-white shadow-lg shadow-indigo-500/25'
-                : 'bg-obsidian-900 border-obsidian-700 text-slate-400'
-                }`}>
-                1
-              </div>
-              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 mt-1.5 text-center">Upload Audio</span>
-            </div>
-
-            {/* Step 2 */}
-            <div className="relative z-10 flex flex-col items-center">
-              <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-xs font-bold border-2 transition-all ${step >= 2
-                ? 'bg-gradient-to-tr from-indigo-600 to-violet-600 border-indigo-400 text-white shadow-lg shadow-indigo-500/25'
-                : 'bg-obsidian-900 border-obsidian-700 text-slate-400'
-                }`}>
-                2
-              </div>
-              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 mt-1.5 text-center">AI Transcribe</span>
-            </div>
-
-            {/* Step 3 */}
-            <div className="relative z-10 flex flex-col items-center">
-              <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-xs font-bold border-2 transition-all ${step >= 3
-                ? 'bg-gradient-to-tr from-coral-500 to-amber-500 border-amber-400 text-white shadow-lg shadow-coral-500/25'
-                : 'bg-obsidian-900 border-obsidian-700 text-slate-400'
-                }`}>
-                3
-              </div>
-              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 mt-1.5 text-center">Smart Summary</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Global Error message */}
-        {errorMessage && (
-          <div
-            role="alert"
-            className="mb-6 p-4 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-sm flex items-start space-x-3 shadow-md animate-fade-in"
-          >
-            <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5 text-rose-400" />
-            <div className="flex-1">
-              <p className="font-semibold text-rose-200">Notice</p>
-              <p className="text-xs text-rose-300/90 mt-0.5">{errorMessage}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setErrorMessage(null)}
-              aria-label="Dismiss error message"
-              className="p-1 rounded-lg text-rose-300/70 hover:text-rose-200 hover:bg-rose-900/40 transition-colors"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        {/* Summary Completion Flash Toast */}
-        {showSummarySuccess && (
-          <div
-            role="status"
-            className="mb-6 p-3.5 rounded-2xl bg-gradient-to-r from-indigo-950/80 via-obsidian-900 to-coral-950/80 border border-indigo-500/40 text-indigo-200 text-xs sm:text-sm flex items-center justify-between shadow-lg shadow-indigo-950/40 animate-fade-in"
-          >
-            <div className="flex items-center space-x-2.5">
-              <CheckCircle2 className="w-4 h-4 text-coral-400 flex-shrink-0" />
-              <span>Summary synthesized with Key Decisions and Action Items!</span>
-            </div>
-            <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-              Ready
-            </span>
-          </div>
-        )}
-
-        {/* Main Responsive Grid Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 items-start">
-          {/* Main Content Area */}
-          <div className="lg:col-span-8 space-y-6 min-w-0">
-            {/* Step 1: Uploading Audio */}
-            {!activeMeeting && (
-              <div className="glass-panel rounded-3xl p-6 sm:p-10 border border-obsidian-700 shadow-sm">
-                <div className="mb-6 text-center max-w-lg mx-auto">
-                  <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-xs font-medium mb-3">
-                    <Wand2 className="w-3.5 h-3.5 text-coral-400" />
-                    <span>Meeting Analysis</span>
-                  </div>
-                  <h2 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-                    Turn Meetings into Action
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-2 leading-relaxed">
-                    Upload an audio recording to extract high-accuracy transcripts, concise executive briefs, key decisions, and interactive checklist items.
-                  </p>
-                </div>
-                <AudioUploader onUploadSuccess={handleUploadSuccess} isProcessing={isTranscribing} />
-              </div>
-            )}
-
-            {/* Transcription in progress loading screen */}
-            {isTranscribing && (
-              <div className="glass-panel rounded-3xl p-8 sm:p-14 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-4 shadow-md">
-                <div className="relative">
-                  <div className="w-16 h-16 rounded-full border-4 border-obsidian-800 border-t-indigo-500 border-r-coral-400 animate-spin" />
-                  <Mic className="w-6 h-6 text-indigo-300 absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
-                </div>
-                <div className="max-w-sm">
-                  <h3 className="text-lg font-bold text-white">Transcribing Meeting Audio</h3>
-                  <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                    Running Groq Whisper Turbo in the cloud. Converting voice to timestamped text in seconds...
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* Loading selected historical meeting details */}
-            {activeMeeting && !activeMeeting.transcript && !isTranscribing && isMeetingLoading && (
-              <div className="glass-panel rounded-3xl p-8 sm:p-14 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-3 shadow-md">
-                <Loader2 className="w-8 h-8 text-indigo-400 animate-spin" />
-                <div>
-                  <h3 className="text-base font-bold text-white">Loading Meeting Details</h3>
-                  <p className="text-xs text-slate-400 mt-1">{activeMeeting.filename || 'Fetching transcript & summary...'}</p>
-                </div>
-              </div>
-            )}
-
-            {/* Uploaded / Failed Transcription Recovery Screen */}
-            {activeMeeting && !activeMeeting.transcript && !isTranscribing && !isMeetingLoading && (
-              <div className="glass-panel rounded-3xl p-8 sm:p-12 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-4 shadow-md">
-                <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shadow-inner">
-                  <AlertCircle className="w-7 h-7" />
-                </div>
-
-                <div className="max-w-md space-y-2">
-                  <div className="inline-flex items-center space-x-2 px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase tracking-wider bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                    <span>Status: {activeMeeting.status || 'uploaded'}</span>
-                  </div>
-                  <h3 className="text-lg font-bold text-white truncate max-w-md">
-                    {activeMeeting.filename || 'Uploaded Recording'}
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                    {errorMessage
-                      ? 'Transcription did not complete. Your audio recording is still saved on the server—you can retry without uploading it again.'
-                      : 'This recording has been uploaded and is ready for transcription.'}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => handleTranscribe(activeMeeting.id, activeMeeting)}
-                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white text-xs sm:text-sm font-medium transition-all shadow-md shadow-indigo-500/20 flex items-center space-x-2 active:scale-95"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span>{activeMeeting.status === 'failed' ? 'Retry Transcription' : 'Start Transcription'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleReset}
-                    className="px-4 py-2.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-800 text-slate-200 border border-obsidian-700 text-xs sm:text-sm font-medium transition-all flex items-center space-x-2"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>Upload Another File</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Results Tabbed Interface */}
-            {activeMeeting?.transcript && !isTranscribing && (
-              <div className="space-y-6">
-                {/* Meeting-Level Task Insights Bar */}
-                {activeMeeting?.task_insights && (activeMeeting.task_insights.total > 0 || activeMeeting.summary) && (
-                  <div
-                    aria-label="Meeting task insights"
-                    className="glass-panel rounded-2xl px-4 py-3 border border-obsidian-700/90 flex flex-wrap items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-                      <span className="font-semibold text-slate-200 truncate max-w-[200px]">
-                        {activeMeeting.filename}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                        Total: <strong className="text-white">{activeMeeting.task_insights.total}</strong>
-                      </span>
-                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300">
-                        Done: <strong>{activeMeeting.task_insights.completed}</strong>
-                      </span>
-                      <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300">
-                        Pending: <strong>{activeMeeting.task_insights.pending}</strong>
-                      </span>
-                      {activeMeeting.task_insights.overdue > 0 && (
-                        <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-300 font-semibold">
-                          Overdue: {activeMeeting.task_insights.overdue}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center space-x-2">
-                      <div className="w-20 h-1.5 rounded-full bg-obsidian-800 overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-indigo-500 to-coral-400 rounded-full transition-all duration-300"
-                          style={{ width: `${activeMeeting.task_insights.completion_percentage}%` }}
-                        />
-                      </div>
-                      <span className="font-semibold text-indigo-300">
-                        {activeMeeting.task_insights.completion_percentage}%
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {/* Responsive Navigation Tabs Bar */}
-                <div
-                  role="tablist"
-                  aria-label="Meeting analysis views"
-                  className="flex items-center space-x-1 sm:space-x-1.5 p-1 sm:p-1.5 rounded-2xl bg-obsidian-900/90 border border-obsidian-700/90 backdrop-blur-md shadow-sm w-full"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'summary'}
-                    onClick={() => setActiveTab('summary')}
-                    className={`flex-1 min-w-0 flex items-center justify-center space-x-1 sm:space-x-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-xl text-xs sm:text-sm font-semibold transition-all select-none ${activeTab === 'summary'
-                      ? 'bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 text-white shadow-md shadow-indigo-500/25'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-obsidian-800/60'
-                      }`}
-                  >
-                    <Sparkles className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-coral-400 flex-shrink-0" />
-                    <span className="truncate">Summary</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'action_items'}
-                    onClick={() => setActiveTab('action_items')}
-                    className={`flex-1 min-w-0 flex items-center justify-center space-x-1 sm:space-x-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-xl text-xs sm:text-sm font-semibold transition-all select-none ${activeTab === 'action_items'
-                      ? 'bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 text-white shadow-md shadow-indigo-500/25'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-obsidian-800/60'
-                      }`}
-                  >
-                    <ListChecks className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-300 flex-shrink-0" />
-                    <span className="truncate">Action Items</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'transcript'}
-                    onClick={() => setActiveTab('transcript')}
-                    className={`flex-1 min-w-0 flex items-center justify-center space-x-1 sm:space-x-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-xl text-xs sm:text-sm font-semibold transition-all select-none ${activeTab === 'transcript'
-                      ? 'bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 text-white shadow-md shadow-indigo-500/25'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-obsidian-800/60'
-                      }`}
-                  >
-                    <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-300 flex-shrink-0" />
-                    <span className="truncate">Transcript</span>
-                  </button>
-                </div>
-
-                {/* Tab 1: Summary */}
-                {activeTab === 'summary' && (
-                  activeMeeting?.summary || (activeMeeting?.summaries && Object.keys(activeMeeting.summaries).length > 0) ? (
-                    <SummaryCard
-                      key={activeMeeting.id}
-                      summary={activeMeeting.summary}
-                      summaryType={selectedSummaryType}
-                      summaries={activeMeeting.summaries || {}}
-                      onSelectSummaryType={(type) => {
-                        setExportError(null);
-                        setSelectedSummaryType(type);
-                      }}
-                      onGenerateSummary={(type, replaceItems) => handleSummarize(type, replaceItems)}
-                      onExportPdf={(type) => handleExport('pdf', type)}
-                      onExportDocx={(type) => handleExport('docx', type)}
-                      onOpenFollowUpEmail={handleOpenFollowUpEmail}
-                      hasEmailDraft={Boolean(emailDraftsByMeeting[activeMeeting.id])}
-                      exportingFormat={exportingFormat}
-                      exportError={exportError}
-                      isSummarizing={isSummarizing}
-                      filename={activeMeeting.filename}
-                    />
-                  ) : (
-                    <div className="glass-panel rounded-3xl p-8 sm:p-12 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-4 min-h-[320px]">
-                      <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20 shadow-inner">
-                        <Sparkles className="w-7 h-7 text-coral-400" />
-                      </div>
-                      <div className="max-w-md">
-                        <h3 className="text-base sm:text-lg font-bold text-slate-100">Ready to Synthesize Meeting</h3>
-                        <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
-                          Choose a summary style and extract key decisions and structured action items with Groq GPT-OSS 120B.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap justify-center gap-2 pt-1" role="radiogroup" aria-label="Summary style">
-                        {[
-                          { id: 'executive', label: 'Executive' },
-                          { id: 'technical', label: 'Technical' },
-                          { id: 'business', label: 'Business' },
-                          { id: 'academic', label: 'Academic' },
-                        ].map((style) => (
-                          <button
-                            key={style.id}
-                            type="button"
-                            onClick={() => setSelectedSummaryType(style.id)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
-                              selectedSummaryType === style.id
-                                ? 'bg-indigo-600/30 border-indigo-400 text-white shadow-sm'
-                                : 'bg-obsidian-900 border-obsidian-700 text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            {style.label}
-                          </button>
-                        ))}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleSummarize(selectedSummaryType)}
-                        disabled={isSummarizing || !activeMeeting?.transcript}
-                        className="mt-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white text-xs sm:text-sm font-medium transition-all shadow-md shadow-indigo-500/20 flex items-center space-x-2 active:scale-95 disabled:opacity-60"
-                      >
-                        {isSummarizing ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Generating Summary...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="w-4 h-4 text-coral-300" />
-                            <span>Generate AI Summary</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )
-                )}
-
-                {/* Tab 2: Action Items */}
-                {activeTab === 'action_items' && (
-                  <ActionItemsViewer
-                    key={activeMeeting.id}
-                    meetingId={activeMeeting.id}
-                    summary={activeMeeting?.summary}
-                    actionItems={activeMeeting?.action_items}
-                    onUpdateActionItem={handleUpdateActionItem}
-                    onCreateActionItem={handleCreateActionItem}
-                    onDeleteActionItem={handleDeleteActionItem}
-                    onExportCsv={() => handleExport('csv')}
-                    isExportingCsv={exportingFormat === 'csv'}
-                    exportError={exportError}
-                    isLoading={isMeetingLoading}
-                    filename={activeMeeting?.filename}
-                    onGoToTranscript={() => setActiveTab('transcript')}
-                  />
-                )}
-
-                {/* Tab 3: Transcript */}
-                {activeTab === 'transcript' && activeMeeting?.transcript && (
-                  <TranscriptViewer
-                    key={activeMeeting.id}
-                    transcript={activeMeeting.transcript}
-                    segments={activeMeeting.segments || []}
-                    audioUrl={activeMeeting.has_audio ? API_ENDPOINTS.meetingAudio(activeMeeting.id) : null}
-                    audioMissing={activeMeeting.has_audio === false && !isMeetingLoading}
-                    isLoading={isMeetingLoading}
-                    filename={activeMeeting.filename}
-                    onSummarize={() => handleSummarize(selectedSummaryType)}
-                    isSummarizing={isSummarizing}
-                  />
-                )}
-              </div>
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Desktop Context Top Bar */}
+        <header className="hidden lg:flex h-14 px-6 xl:px-8 border-b border-line-subtle bg-canvas items-center justify-between gap-4">
+          <div className="flex items-center space-x-2 text-xs min-w-0">
+            <span className="font-medium text-secondary flex-shrink-0">{viewTitles[activeView] || 'Workspace'}</span>
+            {activeView === 'workspace' && activeMeeting?.filename && (
+              <>
+                <span className="text-muted flex-shrink-0">/</span>
+                <span className="font-medium text-ink truncate max-w-lg" title={activeMeeting.filename}>
+                  {activeMeeting.filename}
+                </span>
+              </>
             )}
           </div>
 
-          {/* Persistent History Sidebar (Stacks naturally on mobile/tablet, right column on desktop) */}
-          <div className="lg:col-span-4 w-full">
-            <MeetingHistory
-              meetings={meetings}
-              onSelectMeeting={handleSelectHistoryMeeting}
-              activeMeetingId={activeMeeting?.id}
-              onDeleteMeeting={handleDeleteMeeting}
-              onRefresh={() => fetchMeetings(historyPage)}
-              isLoading={isHistoryLoading}
-              error={historyError}
-              pagination={historyPagination}
-              onPageChange={(nextPage) => setHistoryPage(nextPage)}
+          <div className="flex items-center space-x-3 text-xs flex-shrink-0">
+            {activeView === 'workspace' && activeMeeting?.status && (
+              <span className="px-2 py-0.5 rounded-md bg-surface border border-line-subtle text-secondary capitalize">
+                {activeMeeting.status}
+              </span>
+            )}
+            {isSidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setIsSidebarCollapsed(false)}
+                className="px-2.5 py-1 rounded-lg bg-surface hover:bg-elevated border border-line text-secondary hover:text-ink transition-colors duration-150 inline-flex items-center space-x-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Show History</span>
+              </button>
+            )}
+            <ThemeSelector
+              compact
+              themeMode={themeMode}
+              effectiveTheme={effectiveTheme}
+              onChangeTheme={handleChangeTheme}
             />
           </div>
-        </div>
-          </>
-        )}
-      </main>
+        </header>
+
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {showColdStartNotice && (
+            <div
+              role="status"
+              className="mb-5 px-4 py-3 rounded-xl bg-surface border border-line text-secondary text-xs flex items-center space-x-2.5 animate-fade-in"
+            >
+              <Loader2 className="w-4 h-4 text-accent animate-spin flex-shrink-0" />
+              <span>The backend may be waking up. This can take up to a minute on the free hosting plan.</span>
+            </div>
+          )}
+
+          {activeView === 'analytics' && (
+            <AnalyticsDashboard
+              analytics={analyticsData}
+              isLoading={isAnalyticsLoading}
+              error={analyticsError}
+              onRefresh={fetchAnalytics}
+              onSelectMeetingById={(meetingId) => handleOpenMeetingById(meetingId)}
+              onGoToUpload={handleReset}
+            />
+          )}
+
+          {activeView === 'action_items' && (
+            <AllActionItemsPage
+              items={globalItemsData.items}
+              totalCount={globalItemsData.total_count}
+              filteredCount={globalItemsData.filtered_count}
+              assignees={globalItemsData.assignees}
+              filters={globalFilters}
+              pagination={globalItemsData.pagination}
+              isLoading={isGlobalItemsLoading}
+              error={globalItemsError}
+              onChangeFilters={handleChangeGlobalFilters}
+              onResetFilters={handleResetGlobalFilters}
+              onPageChange={(nextPage) => setGlobalPage(nextPage)}
+              onRefresh={() => fetchGlobalActionItems(globalFilters, globalPage)}
+              onUpdateActionItem={handleUpdateActionItem}
+              onOpenMeeting={(meetingId) => handleOpenMeetingById(meetingId, 'action_items')}
+            />
+          )}
+
+          {activeView === 'workspace' && (
+            <div className="space-y-6">
+              {/* Quiet Upload Workflow Indicator (only before a meeting is selected) */}
+              {!activeMeeting && (
+                <div className="max-w-2xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs pb-3 border-b border-line-subtle">
+                  {[
+                    { num: 1, label: 'Upload Audio' },
+                    { num: 2, label: 'AI Transcribe' },
+                    { num: 3, label: 'Smart Summary' },
+                  ].map((item, idx) => {
+                    const isCurrent = step === item.num;
+                    const isDone = step > item.num;
+                    return (
+                      <div key={item.num} className="flex items-center space-x-2">
+                        <span
+                          className={`w-5 h-5 rounded-full text-[11px] font-semibold flex items-center justify-center border ${
+                            isCurrent
+                              ? 'bg-accent border-accent text-accent-contrast'
+                              : isDone
+                              ? 'bg-elevated border-accent/60 text-accent'
+                              : 'bg-surface border-line text-secondary'
+                          }`}
+                        >
+                          {item.num}
+                        </span>
+                        <span className={isCurrent ? 'font-medium text-ink' : 'text-secondary'}>
+                          {item.label}
+                        </span>
+                        {idx < 2 && <span className="hidden sm:inline text-muted/60 pl-3">—</span>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Global Error message */}
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="px-4 py-3 rounded-xl bg-status-dangerBg border border-status-danger/35 text-status-danger text-sm flex items-start space-x-3 animate-fade-in"
+                >
+                  <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-medium text-ink">Notice</p>
+                    <p className="text-xs text-status-danger mt-0.5">{errorMessage}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setErrorMessage(null)}
+                    aria-label="Dismiss error message"
+                    className="p-1 rounded-lg text-secondary hover:text-ink hover:bg-elevated transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {/* Summary Completion Flash Toast */}
+              {showSummarySuccess && (
+                <div
+                  role="status"
+                  className="px-4 py-3 rounded-xl bg-surface border border-status-success/40 text-ink text-xs flex items-center justify-between animate-fade-in"
+                >
+                  <div className="flex items-center space-x-2">
+                    <CheckCircle2 className="w-4 h-4 text-status-success flex-shrink-0" />
+                    <span>Summary synthesized with Key Decisions and Action Items.</span>
+                  </div>
+                  <span className="text-[11px] font-medium text-status-success">Ready</span>
+                </div>
+              )}
+
+              {/* Step 1: Uploading Audio */}
+              {!activeMeeting && (
+                <div className="max-w-2xl mx-auto space-y-5">
+                  <div className="bg-surface rounded-xl p-6 sm:p-8 border border-line">
+                    <div className="mb-5">
+                      <p className="text-[11px] font-medium uppercase tracking-wider text-accent mb-1">
+                        Meetwise · Meetings, made actionable.
+                      </p>
+                      <h1 className="text-lg sm:text-xl font-semibold text-ink tracking-tight">
+                        Turn Meetings into Action
+                      </h1>
+                      <p className="text-xs sm:text-sm text-secondary mt-1 leading-relaxed">
+                        Upload an audio recording to extract timestamped transcripts, structured summaries, key decisions, and trackable action items.
+                      </p>
+                    </div>
+                    <AudioUploader onUploadSuccess={handleUploadSuccess} isProcessing={isTranscribing} />
+                  </div>
+
+                  {(historyPagination.total > 0 || meetings.length > 0) && (
+                    <div className="lg:hidden flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setIsMobileNavOpen(true)}
+                        className="text-xs font-medium text-secondary hover:text-accent transition-colors inline-flex items-center space-x-1.5"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>Browse past meetings ({historyPagination.total || meetings.length})</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Transcription in progress loading screen */}
+              {isTranscribing && (
+                <div className="bg-surface rounded-xl p-8 sm:p-12 border border-line text-center flex flex-col items-center justify-center space-y-4">
+                  <div className="relative">
+                    <div className="w-12 h-12 rounded-full border-2 border-line border-t-accent animate-spin" />
+                    <Mic className="w-5 h-5 text-accent absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
+                  </div>
+                  <div className="max-w-sm">
+                    <h3 className="text-base font-semibold text-ink">Transcribing Meeting Audio</h3>
+                    <p className="text-xs text-secondary mt-1.5 leading-relaxed">
+                      Running Groq Whisper Turbo in the cloud. Converting speech to timestamped text...
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Loading selected historical meeting details */}
+              {activeMeeting && !activeMeeting.transcript && !isTranscribing && isMeetingLoading && (
+                <div className="bg-surface rounded-xl p-8 sm:p-12 border border-line text-center flex flex-col items-center justify-center space-y-3">
+                  <Loader2 className="w-6 h-6 text-accent animate-spin" />
+                  <div>
+                    <h3 className="text-base font-semibold text-ink">Loading Meeting Details</h3>
+                    <p className="text-xs text-secondary mt-1">{activeMeeting.filename || 'Fetching transcript & summary...'}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Uploaded / Failed Transcription Recovery Screen */}
+              {activeMeeting && !activeMeeting.transcript && !isTranscribing && !isMeetingLoading && (
+                <div className="bg-surface rounded-xl p-8 sm:p-10 border border-line text-center flex flex-col items-center justify-center space-y-4">
+                  <div className="w-11 h-11 rounded-xl bg-status-dangerBg border border-status-danger/35 text-status-danger flex items-center justify-center">
+                    <AlertCircle className="w-5 h-5" />
+                  </div>
+
+                  <div className="max-w-md space-y-1.5">
+                    <span className="inline-block text-[11px] font-medium uppercase tracking-wider text-secondary">
+                      Status: {activeMeeting.status || 'uploaded'}
+                    </span>
+                    <h3 className="text-base font-semibold text-ink truncate max-w-md">
+                      {activeMeeting.filename || 'Uploaded Recording'}
+                    </h3>
+                    <p className="text-xs sm:text-sm text-secondary leading-relaxed">
+                      {errorMessage
+                        ? 'Transcription did not complete. Your audio recording is still saved on the server—you can retry without uploading it again.'
+                        : 'This recording has been uploaded and is ready for transcription.'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handleTranscribe(activeMeeting.id, activeMeeting)}
+                      className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs sm:text-sm font-semibold transition-colors inline-flex items-center space-x-2"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>{activeMeeting.status === 'failed' ? 'Retry Transcription' : 'Start Transcription'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="px-4 py-2 rounded-lg bg-elevated hover:bg-subtle text-ink border border-line text-xs sm:text-sm font-medium transition-colors inline-flex items-center space-x-2"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>Upload Another File</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Results Tabbed Interface */}
+              {activeMeeting?.transcript && !isTranscribing && (
+                <div className="space-y-5">
+                  {/* Meeting Header & Task Insights Strip */}
+                  <div className="pb-4 border-b border-line-subtle flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <h1 className="text-lg sm:text-xl font-semibold text-ink tracking-tight break-words">
+                        {activeMeeting.filename}
+                      </h1>
+                    </div>
+
+                    {activeMeeting?.task_insights && (activeMeeting.task_insights.total > 0 || activeMeeting.summary) && (
+                      <div
+                        aria-label="Meeting task insights"
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-secondary tabular-nums flex-shrink-0"
+                      >
+                        <span>
+                          Total <strong className="text-ink">{activeMeeting.task_insights.total}</strong>
+                        </span>
+                        <span>
+                          Done <strong className="text-status-success">{activeMeeting.task_insights.completed}</strong>
+                        </span>
+                        <span>
+                          Pending <strong className="text-status-warning">{activeMeeting.task_insights.pending}</strong>
+                        </span>
+                        {activeMeeting.task_insights.overdue > 0 && (
+                          <span className="text-status-danger font-medium">
+                            {activeMeeting.task_insights.overdue} overdue
+                          </span>
+                        )}
+                        <div className="flex items-center space-x-2 pl-1">
+                          <div className="w-20 h-1.5 rounded-full bg-subtle overflow-hidden">
+                            <div
+                              className="h-full bg-accent rounded-full transition-all duration-300"
+                              style={{ width: `${activeMeeting.task_insights.completion_percentage}%` }}
+                            />
+                          </div>
+                          <span className="font-medium text-accent">
+                            {activeMeeting.task_insights.completion_percentage}%
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Minimal Segmented Tabs Bar */}
+                  <div
+                    role="tablist"
+                    aria-label="Meeting analysis views"
+                    className="inline-flex items-center space-x-1 p-1 rounded-xl bg-surface border border-line w-full sm:w-auto"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'summary'}
+                      onClick={() => setActiveTab('summary')}
+                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                        activeTab === 'summary'
+                          ? 'bg-elevated text-ink border border-line'
+                          : 'text-secondary hover:text-ink border border-transparent'
+                      }`}
+                    >
+                      <Sparkles className={`w-3.5 h-3.5 flex-shrink-0 ${activeTab === 'summary' ? 'text-accent' : ''}`} />
+                      <span className="truncate">Summary</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'action_items'}
+                      onClick={() => setActiveTab('action_items')}
+                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                        activeTab === 'action_items'
+                          ? 'bg-elevated text-ink border border-line'
+                          : 'text-secondary hover:text-ink border border-transparent'
+                      }`}
+                    >
+                      <ListChecks className={`w-3.5 h-3.5 flex-shrink-0 ${activeTab === 'action_items' ? 'text-accent' : ''}`} />
+                      <span className="truncate">Action Items</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'transcript'}
+                      onClick={() => setActiveTab('transcript')}
+                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                        activeTab === 'transcript'
+                          ? 'bg-elevated text-ink border border-line'
+                          : 'text-secondary hover:text-ink border border-transparent'
+                      }`}
+                    >
+                      <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${activeTab === 'transcript' ? 'text-accent' : ''}`} />
+                      <span className="truncate">Transcript</span>
+                    </button>
+                  </div>
+
+                  {/* Tab 1: Summary */}
+                  {activeTab === 'summary' && (
+                    activeMeeting?.summary || (activeMeeting?.summaries && Object.keys(activeMeeting.summaries).length > 0) ? (
+                      <SummaryCard
+                        key={activeMeeting.id}
+                        summary={activeMeeting.summary}
+                        summaryType={selectedSummaryType}
+                        summaries={activeMeeting.summaries || {}}
+                        onSelectSummaryType={(type) => {
+                          setExportError(null);
+                          setSelectedSummaryType(type);
+                        }}
+                        onGenerateSummary={(type, replaceItems) => handleSummarize(type, replaceItems)}
+                        onExportPdf={(type) => handleExport('pdf', type)}
+                        onExportDocx={(type) => handleExport('docx', type)}
+                        onOpenFollowUpEmail={handleOpenFollowUpEmail}
+                        hasEmailDraft={Boolean(emailDraftsByMeeting[activeMeeting.id])}
+                        exportingFormat={exportingFormat}
+                        exportError={exportError}
+                        isSummarizing={isSummarizing}
+                        filename={activeMeeting.filename}
+                      />
+                    ) : (
+                      <div className="bg-surface rounded-xl p-8 sm:p-10 border border-line text-center flex flex-col items-center justify-center space-y-4 min-h-[280px]">
+                        <div className="max-w-md">
+                          <h3 className="text-base font-semibold text-ink">Ready to Synthesize Meeting</h3>
+                          <p className="text-xs sm:text-sm text-secondary mt-1 leading-relaxed">
+                            Choose a summary perspective and extract key decisions and structured action items.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap justify-center gap-1.5 pt-1" role="radiogroup" aria-label="Summary style">
+                          {[
+                            { id: 'executive', label: 'Executive' },
+                            { id: 'technical', label: 'Technical' },
+                            { id: 'business', label: 'Business' },
+                            { id: 'academic', label: 'Academic' },
+                          ].map((style) => (
+                            <button
+                              key={style.id}
+                              type="button"
+                              onClick={() => setSelectedSummaryType(style.id)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors duration-150 ${
+                                selectedSummaryType === style.id
+                                  ? 'bg-elevated border-accent text-ink'
+                                  : 'bg-canvas border-line text-secondary hover:text-ink'
+                              }`}
+                            >
+                              {style.label}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSummarize(selectedSummaryType)}
+                          disabled={isSummarizing || !activeMeeting?.transcript}
+                          className="mt-1 px-4 py-2 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs sm:text-sm font-semibold transition-colors inline-flex items-center space-x-2 disabled:opacity-50"
+                        >
+                          {isSummarizing ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Generating Summary...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-4 h-4" />
+                              <span>Generate AI Summary</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )
+                  )}
+
+                  {/* Tab 2: Action Items */}
+                  {activeTab === 'action_items' && (
+                    <ActionItemsViewer
+                      key={activeMeeting.id}
+                      meetingId={activeMeeting.id}
+                      summary={activeMeeting?.summary}
+                      actionItems={activeMeeting?.action_items}
+                      onUpdateActionItem={handleUpdateActionItem}
+                      onCreateActionItem={handleCreateActionItem}
+                      onDeleteActionItem={handleDeleteActionItem}
+                      onExportCsv={() => handleExport('csv')}
+                      isExportingCsv={exportingFormat === 'csv'}
+                      exportError={exportError}
+                      isLoading={isMeetingLoading}
+                      filename={activeMeeting?.filename}
+                      onGoToTranscript={() => setActiveTab('transcript')}
+                    />
+                  )}
+
+                  {/* Tab 3: Transcript */}
+                  {activeTab === 'transcript' && activeMeeting?.transcript && (
+                    <TranscriptViewer
+                      key={activeMeeting.id}
+                      transcript={activeMeeting.transcript}
+                      segments={activeMeeting.segments || []}
+                      audioUrl={activeMeeting.has_audio ? API_ENDPOINTS.meetingAudio(activeMeeting.id) : null}
+                      audioMissing={activeMeeting.has_audio === false && !isMeetingLoading}
+                      isLoading={isMeetingLoading}
+                      filename={activeMeeting.filename}
+                      onSummarize={() => handleSummarize(selectedSummaryType)}
+                      isSummarizing={isSummarizing}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+      </div>
 
       <FollowUpEmailModal
         isOpen={isEmailModalOpen && Boolean(activeMeeting)}

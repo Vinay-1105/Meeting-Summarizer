@@ -1,7 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
-  ListChecks,
   Check,
   Copy,
   Download,
@@ -11,9 +10,6 @@ import {
   ClipboardList,
   Loader2,
   AlertCircle,
-  User,
-  Calendar,
-  Flag,
   Pencil,
   Trash2,
   Plus,
@@ -25,17 +21,17 @@ import { sanitizeMarkdownText } from '../utils/formatters';
 const NO_ACTION_ITEMS_RE = /^(no (explicit )?(action items|tasks)( were| have been)? (identified|detected|found|mentioned|discussed|assigned)\.?|none\.?|n\/a\.?)$/i;
 
 const PRIORITY_STYLES = {
-  high: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-  medium: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  low: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+  high: 'bg-status-danger/10 text-status-danger border-status-danger/25',
+  medium: 'bg-status-warning/10 text-status-warning border-status-warning/25',
+  low: 'bg-accent-secondary/10 text-accent-secondary border-accent-secondary/25',
 };
 
 const actionItemMarkdownComponents = {
   p: ({ children }) => <span>{children}</span>,
-  strong: ({ children }) => <strong className="font-semibold text-slate-100">{children}</strong>,
-  em: ({ children }) => <em className="text-coral-300 font-medium not-italic">{children}</em>,
+  strong: ({ children }) => <strong className="font-semibold text-ink">{children}</strong>,
+  em: ({ children }) => <em className="text-secondary not-italic">{children}</em>,
   code: ({ children }) => (
-    <code className="font-mono text-xs bg-obsidian-850 text-indigo-300 px-1.5 py-0.5 rounded-md border border-obsidian-700">
+    <code className="font-mono text-xs bg-elevated text-accent px-1.5 py-0.5 rounded border border-line">
       {children}
     </code>
   )
@@ -135,6 +131,7 @@ export default function ActionItemsViewer({
         assignee: item.assignee || 'TBD',
         priority: (item.priority || 'medium').toLowerCase(),
         deadline: item.deadline || 'TBD',
+        deadlineStatus: item.deadline_status || null,
         isCompleted: Boolean(item.is_completed),
         persisted: true,
       }))
@@ -144,6 +141,7 @@ export default function ActionItemsViewer({
         assignee: null,
         priority: null,
         deadline: null,
+        deadlineStatus: null,
         isCompleted: Boolean(localCheckedItems[item.id]),
         persisted: false,
       }));
@@ -288,13 +286,13 @@ export default function ActionItemsViewer({
 
   if (!summary && !hasPersistedItems) {
     return (
-      <div className="glass-panel rounded-3xl p-8 sm:p-12 border border-obsidian-700 text-center flex flex-col items-center justify-center space-y-4 min-h-[340px]">
-        <div className="w-14 h-14 rounded-2xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20 shadow-inner">
-          <ClipboardList className="w-7 h-7" />
+      <div className="bg-surface rounded-xl p-8 sm:p-10 border border-line text-center flex flex-col items-center justify-center space-y-4 min-h-[280px]">
+        <div className="w-11 h-11 rounded-xl bg-elevated text-accent flex items-center justify-center border border-line">
+          <ClipboardList className="w-5 h-5" />
         </div>
         <div className="max-w-md">
-          <h3 className="text-base sm:text-lg font-bold text-slate-100">Ready to Extract Action Items</h3>
-          <p className="text-xs sm:text-sm text-slate-400 mt-1.5 leading-relaxed">
+          <h3 className="text-base font-semibold text-ink">Ready to Extract Action Items</h3>
+          <p className="text-xs sm:text-sm text-secondary mt-1 leading-relaxed">
             Generate an AI summary to automatically detect and extract owners, priorities, tasks, and deadlines from this meeting.
           </p>
         </div>
@@ -302,9 +300,9 @@ export default function ActionItemsViewer({
           <button
             type="button"
             onClick={onGoToTranscript}
-            className="mt-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white text-xs sm:text-sm font-medium transition-all shadow-md shadow-indigo-500/20 flex items-center space-x-2"
+            className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold transition-colors inline-flex items-center space-x-1.5"
           >
-            <Sparkles className="w-4 h-4 text-coral-300" />
+            <Sparkles className="w-3.5 h-3.5" />
             <span>Generate Summary Now</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
@@ -314,43 +312,40 @@ export default function ActionItemsViewer({
   }
 
   return (
-    <div className="glass-panel-glow rounded-3xl p-5 sm:p-8 border border-indigo-500/30 flex flex-col space-y-5">
+    <div className="bg-surface rounded-xl p-5 sm:p-6 border border-line flex flex-col space-y-5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-obsidian-700">
-        <div className="flex items-center space-x-3">
-          <div className="p-2.5 rounded-2xl bg-gradient-to-tr from-indigo-600/30 to-coral-500/20 text-coral-400 border border-coral-500/30 shadow-md">
-            <ListChecks className="w-6 h-6" />
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-line-subtle">
+        <div>
+          <div className="flex items-center space-x-2.5 flex-wrap gap-y-1">
+            <h2 className="text-base sm:text-lg font-semibold text-ink tracking-tight">
+              Action Items & Deliverables
+            </h2>
+            {totalCount > 0 && (
+              <span className="text-xs font-medium px-2 py-0.5 rounded-md bg-canvas text-body border border-line tabular-nums">
+                {completedCount} of {totalCount} Done
+              </span>
+            )}
+            {isLoading && (
+              <span className="inline-flex items-center space-x-1 text-[11px] text-secondary">
+                <Loader2 className="w-3 h-3 animate-spin text-accent" />
+                <span>Syncing...</span>
+              </span>
+            )}
           </div>
-          <div>
-            <div className="flex items-center space-x-2.5 flex-wrap gap-y-1">
-              <h2 className="text-xl font-bold text-white tracking-tight">Action Items & Deliverables</h2>
-              {totalCount > 0 && (
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                  {completedCount} of {totalCount} Done
-                </span>
-              )}
-              {isLoading && (
-                <span className="inline-flex items-center space-x-1 text-[11px] text-indigo-300">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Syncing...</span>
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Editable task list with assignees, priorities, and deadlines
-            </p>
-          </div>
+          <p className="text-xs text-secondary mt-0.5">
+            Editable task list with assignees, priorities, and deadlines
+          </p>
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onCreateActionItem && meetingId && (
             <button
               type="button"
               onClick={() => setShowAddForm((prev) => !prev)}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 text-xs font-medium transition-all active:scale-95"
+              className="h-8 px-3 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold transition-colors inline-flex items-center space-x-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
-              <Plus className="w-3.5 h-3.5 text-coral-400" />
+              <Plus className="w-3.5 h-3.5" />
               <span>Add Task</span>
             </button>
           )}
@@ -359,10 +354,10 @@ export default function ActionItemsViewer({
             type="button"
             onClick={handleCopy}
             disabled={totalCount === 0}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 disabled:opacity-40"
+            className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs font-medium transition-colors inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             title="Copy task checklist"
           >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-slate-300" />}
+            {copied ? <Check className="w-3.5 h-3.5 text-status-success" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copied ? 'Copied' : 'Copy'}</span>
           </button>
 
@@ -370,10 +365,10 @@ export default function ActionItemsViewer({
             type="button"
             onClick={handleDownload}
             disabled={totalCount === 0}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 disabled:opacity-40"
+            className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs font-medium transition-colors inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             title="Download Markdown task checklist"
           >
-            <Download className="w-3.5 h-3.5 text-slate-300" />
+            <Download className="w-3.5 h-3.5" />
             <span>Export MD</span>
           </button>
 
@@ -382,13 +377,13 @@ export default function ActionItemsViewer({
               type="button"
               onClick={onExportCsv}
               disabled={totalCount === 0 || isExportingCsv}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-emerald-300 text-xs font-medium transition-all active:scale-95 disabled:opacity-40"
+              className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-status-success text-xs font-medium transition-colors inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
               title="Export action items as CSV"
             >
               {isExportingCsv ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+                <FileSpreadsheet className="w-3.5 h-3.5" />
               )}
               <span>{isExportingCsv ? 'Exporting...' : 'Export CSV'}</span>
             </button>
@@ -398,64 +393,80 @@ export default function ActionItemsViewer({
 
       {/* Add Task Inline Form */}
       {showAddForm && (
-        <form onSubmit={handleAddSubmit} className="p-4 rounded-2xl bg-obsidian-900/90 border border-indigo-500/40 space-y-3 animate-fade-in">
+        <form onSubmit={handleAddSubmit} className="p-4 rounded-xl bg-canvas border border-line space-y-3 animate-fade-in">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-indigo-200">New Action Item</span>
+            <span className="text-xs font-semibold text-ink">New Action Item</span>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
               aria-label="Cancel adding action item"
-              className="p-1 text-slate-400 hover:text-slate-200 rounded-lg"
+              className="p-1 text-secondary hover:text-ink rounded-md"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          <input
-            type="text"
-            required
-            placeholder="Describe the action item..."
-            value={newTask.description}
-            onChange={(e) => setNewTask((prev) => ({ ...prev, description: e.target.value }))}
-            className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-          />
+          <div>
+            <label htmlFor="new-task-desc" className="sr-only">Task description</label>
+            <input
+              id="new-task-desc"
+              type="text"
+              required
+              placeholder="Describe the action item..."
+              value={newTask.description}
+              onChange={(e) => setNewTask((prev) => ({ ...prev, description: e.target.value }))}
+              className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs sm:text-sm text-ink placeholder-muted focus:outline-none focus:border-accent"
+            />
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <input
-              type="text"
-              placeholder="Assignee (e.g., Mira)"
-              value={newTask.assignee}
-              onChange={(e) => setNewTask((prev) => ({ ...prev, assignee: e.target.value }))}
-              className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-            />
-            <select
-              aria-label="Priority"
-              value={newTask.priority}
-              onChange={(e) => setNewTask((prev) => ({ ...prev, priority: e.target.value }))}
-              className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-            >
-              <option value="high">High Priority</option>
-              <option value="medium">Medium Priority</option>
-              <option value="low">Low Priority</option>
-            </select>
-            <input
-              type="text"
-              placeholder="Deadline (e.g., Friday)"
-              value={newTask.deadline}
-              onChange={(e) => setNewTask((prev) => ({ ...prev, deadline: e.target.value }))}
-              className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-            />
+            <div>
+              <label htmlFor="new-task-assignee" className="sr-only">Assignee</label>
+              <input
+                id="new-task-assignee"
+                type="text"
+                placeholder="Assignee (e.g., Mira)"
+                value={newTask.assignee}
+                onChange={(e) => setNewTask((prev) => ({ ...prev, assignee: e.target.value }))}
+                className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
+              />
+            </div>
+            <div>
+              <label htmlFor="new-task-priority" className="sr-only">Priority</label>
+              <select
+                id="new-task-priority"
+                aria-label="Priority"
+                value={newTask.priority}
+                onChange={(e) => setNewTask((prev) => ({ ...prev, priority: e.target.value }))}
+                className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs text-ink focus:outline-none focus:border-accent"
+              >
+                <option value="high">High Priority</option>
+                <option value="medium">Medium Priority</option>
+                <option value="low">Low Priority</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="new-task-deadline" className="sr-only">Deadline</label>
+              <input
+                id="new-task-deadline"
+                type="text"
+                placeholder="Deadline (e.g., Friday)"
+                value={newTask.deadline}
+                onChange={(e) => setNewTask((prev) => ({ ...prev, deadline: e.target.value }))}
+                className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
+              />
+            </div>
           </div>
           <div className="flex justify-end space-x-2">
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="px-3 py-1.5 rounded-xl bg-obsidian-850 border border-obsidian-700 text-xs text-slate-300"
+              className="px-3 py-1.5 rounded-lg bg-surface hover:bg-elevated border border-line text-xs text-secondary hover:text-ink"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isCreating || !newTask.description.trim()}
-              className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-coral-500 text-white text-xs font-medium flex items-center space-x-1.5 disabled:opacity-50"
+              className="px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold inline-flex items-center space-x-1.5 disabled:opacity-50"
             >
               {isCreating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>Save Task</span>
@@ -466,26 +477,26 @@ export default function ActionItemsViewer({
 
       {/* Inline persistence or export error */}
       {(actionError || exportError) && (
-        <div role="alert" className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center space-x-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+        <div role="alert" className="px-3.5 py-2.5 rounded-xl bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0" />
           <span>{actionError || exportError}</span>
         </div>
       )}
 
       {/* Progress & Filter Bar */}
       {totalCount > 0 && (
-        <div className="bg-obsidian-900/60 p-4 rounded-2xl border border-obsidian-700 space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="font-medium text-slate-300">Execution Progress</span>
-            <span className="font-semibold text-coral-400">{progressPercent}%</span>
+        <div className="bg-canvas/60 p-3.5 rounded-xl border border-line-subtle space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-secondary">Execution Progress</span>
+            <span className="font-semibold text-accent tabular-nums">{progressPercent}%</span>
           </div>
-          <div className="w-full h-2 rounded-full bg-obsidian-800 overflow-hidden">
+          <div className="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-coral-400 transition-all duration-300 rounded-full shadow-sm"
+              className="h-full bg-accent transition-all duration-300 rounded-full"
               style={{ width: `${progressPercent}%` }}
             />
           </div>
-          <div className="flex items-center space-x-1.5 pt-1">
+          <div className="flex items-center space-x-1.5 pt-0.5">
             {[
               { id: 'all', label: `All (${totalCount})` },
               { id: 'open', label: `Open (${totalCount - completedCount})` },
@@ -495,10 +506,10 @@ export default function ActionItemsViewer({
                 key={tab.id}
                 type="button"
                 onClick={() => setStatusFilter(tab.id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                   statusFilter === tab.id
-                    ? 'bg-indigo-600/30 text-indigo-200 border border-indigo-500/40'
-                    : 'text-slate-400 hover:text-slate-200 bg-obsidian-950/60 border border-obsidian-700/70'
+                    ? 'bg-elevated text-ink border-line'
+                    : 'text-secondary hover:text-ink bg-transparent border-transparent'
                 }`}
               >
                 {tab.label}
@@ -509,19 +520,19 @@ export default function ActionItemsViewer({
       )}
 
       {/* Checklist Content */}
-      <div className="space-y-2.5">
+      <div className="divide-y divide-line-subtle border-y border-line-subtle">
         {isLoading && !hasPersistedItems ? (
-          <div className="p-8 rounded-2xl bg-obsidian-900/40 border border-obsidian-700/80 text-center flex flex-col items-center space-y-2">
-            <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
-            <p className="text-xs text-slate-400">Loading saved action items...</p>
+          <div className="p-8 text-center flex flex-col items-center space-y-2">
+            <Loader2 className="w-5 h-5 text-accent animate-spin" />
+            <p className="text-xs text-secondary">Loading saved action items...</p>
           </div>
         ) : filteredItems.length === 0 ? (
-          <div className="p-8 rounded-2xl bg-obsidian-900/40 border border-obsidian-700/80 text-center">
-            <CheckCircle2 className="w-8 h-8 text-indigo-400/50 mx-auto mb-2" />
-            <p className="text-sm font-semibold text-slate-300">
+          <div className="p-8 text-center">
+            <CheckCircle2 className="w-7 h-7 text-accent/60 mx-auto mb-2" />
+            <p className="text-sm font-semibold text-ink">
               {totalCount === 0 ? 'No explicit action items detected' : 'No tasks match this filter'}
             </p>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-secondary mt-1">
               {totalCount === 0
                 ? 'You can still add manual tasks using the Add Task button above.'
                 : 'Switch filters to view all tasks.'}
@@ -538,14 +549,15 @@ export default function ActionItemsViewer({
                 <form
                   key={item.id}
                   onSubmit={(e) => handleSaveEdit(e, item.id)}
-                  className="p-4 rounded-2xl bg-obsidian-900 border border-indigo-500/50 space-y-3"
+                  className="p-3.5 bg-canvas/70 space-y-3"
                 >
                   <input
                     type="text"
                     required
+                    aria-label="Edit task description"
                     value={editForm.description}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, description: e.target.value }))}
-                    className="w-full bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                    className="w-full bg-input border border-line rounded-lg px-3 py-2 text-xs sm:text-sm text-ink focus:outline-none focus:border-accent"
                   />
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <input
@@ -553,13 +565,13 @@ export default function ActionItemsViewer({
                       aria-label="Edit assignee"
                       value={editForm.assignee}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, assignee: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     />
                     <select
                       aria-label="Edit priority"
                       value={editForm.priority}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, priority: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     >
                       <option value="high">High</option>
                       <option value="medium">Medium</option>
@@ -570,21 +582,21 @@ export default function ActionItemsViewer({
                       aria-label="Edit deadline"
                       value={editForm.deadline}
                       onChange={(e) => setEditForm((prev) => ({ ...prev, deadline: e.target.value }))}
-                      className="bg-obsidian-950 border border-obsidian-700 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                      className="bg-input border border-line rounded-lg px-3 py-1.5 text-xs text-ink focus:outline-none focus:border-accent"
                     />
                   </div>
                   <div className="flex justify-end space-x-2">
                     <button
                       type="button"
                       onClick={() => setEditingId(null)}
-                      className="px-3 py-1.5 rounded-xl bg-obsidian-850 border border-obsidian-700 text-xs text-slate-300"
+                      className="px-3 py-1.5 rounded-lg bg-surface border border-line text-xs text-secondary hover:text-ink"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={isSaving}
-                      className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center space-x-1.5 disabled:opacity-50"
+                      className="px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold inline-flex items-center space-x-1.5 disabled:opacity-50"
                     >
                       {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                       <span>Save</span>
@@ -597,10 +609,8 @@ export default function ActionItemsViewer({
             return (
               <div
                 key={item.id}
-                className={`p-3.5 sm:p-4 rounded-2xl border transition-all group flex items-start justify-between gap-3 ${
-                  isChecked
-                    ? 'bg-obsidian-900/40 border-obsidian-700/70 text-slate-400'
-                    : 'bg-obsidian-900/80 border-obsidian-700 hover:bg-obsidian-850 hover:border-indigo-500/40 text-slate-200 shadow-sm'
+                className={`py-3 px-2 transition-colors group flex items-start justify-between gap-3 ${
+                  isChecked ? 'opacity-70' : 'hover:bg-elevated/40'
                 }`}
               >
                 <button
@@ -609,23 +619,23 @@ export default function ActionItemsViewer({
                   aria-checked={isChecked}
                   disabled={isSaving}
                   onClick={() => toggleCheck(item)}
-                  className="flex-1 text-left flex items-start space-x-3.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/60 rounded-xl disabled:opacity-75"
+                  className="flex-1 text-left flex items-start space-x-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 rounded-lg disabled:opacity-75"
                 >
-                  <div className={`mt-0.5 flex-shrink-0 w-5 h-5 rounded-lg flex items-center justify-center border transition-all ${
+                  <div className={`mt-0.5 flex-shrink-0 w-[18px] h-[18px] rounded-[5px] flex items-center justify-center border transition-colors ${
                     isChecked
-                      ? 'bg-gradient-to-tr from-indigo-600 to-violet-600 border-indigo-500 text-white shadow-sm shadow-indigo-500/30'
-                      : 'border-obsidian-600 bg-obsidian-950 group-hover:border-indigo-400'
+                      ? 'bg-accent border-accent text-accent-contrast'
+                      : 'border-line-strong bg-canvas group-hover:border-accent/60'
                   }`}>
                     {isSaving ? (
-                      <Loader2 className="w-3 h-3 animate-spin text-indigo-300" />
+                      <Loader2 className="w-3 h-3 animate-spin text-accent" />
                     ) : (
-                      isChecked && <Check className="w-3.5 h-3.5 stroke-[3]" />
+                      isChecked && <Check className="w-3 h-3 stroke-[3]" />
                     )}
                   </div>
 
-                  <div className="flex-1 space-y-2 min-w-0">
-                    <div className={`text-xs sm:text-sm leading-relaxed ${
-                      isChecked ? 'line-through text-slate-400' : 'text-slate-200'
+                  <div className="flex-1 space-y-1.5 min-w-0">
+                    <div className={`text-xs sm:text-sm leading-6 max-w-3xl ${
+                      isChecked ? 'line-through text-secondary' : 'text-ink'
                     }`}>
                       <ReactMarkdown components={actionItemMarkdownComponents}>
                         {item.text}
@@ -633,33 +643,34 @@ export default function ActionItemsViewer({
                     </div>
 
                     {item.persisted && (
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                          <User className="w-3 h-3 text-indigo-400" />
-                          <span>{item.assignee}</span>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-secondary">
+                        <span>Assignee: <strong className="font-medium text-body">{item.assignee}</strong></span>
+                        <span className="text-muted/60">·</span>
+                        <span className={`px-1.5 py-0.5 rounded border capitalize font-medium ${PRIORITY_STYLES[item.priority] || PRIORITY_STYLES.medium}`}>
+                          {item.priority}
                         </span>
-                        <span className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-md border capitalize font-medium ${PRIORITY_STYLES[item.priority] || PRIORITY_STYLES.medium}`}>
-                          <Flag className="w-3 h-3" />
-                          <span>{item.priority}</span>
-                        </span>
-                        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-obsidian-850 border border-obsidian-700 text-slate-300">
-                          <Calendar className="w-3 h-3 text-coral-400" />
-                          <span>{item.deadline}</span>
-                        </span>
+                        <span className="text-muted/60">·</span>
+                        <span>Due: <strong className="font-medium text-body">{item.deadline}</strong></span>
+                        {item.deadlineStatus === 'overdue' && !isChecked && (
+                          <>
+                            <span className="text-muted/60">·</span>
+                            <span className="text-status-danger font-medium">Overdue</span>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
                 </button>
 
                 {item.persisted && (updateHandler || onDeleteActionItem) && (
-                  <div className="flex items-center space-x-1 flex-shrink-0">
+                  <div className="flex items-center space-x-1 flex-shrink-0 sm:opacity-65 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150">
                     {updateHandler && (
                       <button
                         type="button"
                         onClick={() => startEditing(item)}
                         aria-label={`Edit action item ${item.text}`}
                         title="Edit task"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-obsidian-800 transition-colors"
+                        className="p-1.5 rounded-lg text-secondary hover:text-ink hover:bg-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
@@ -671,7 +682,7 @@ export default function ActionItemsViewer({
                         onClick={() => handleDelete(item.id)}
                         aria-label={`Delete action item ${item.text}`}
                         title="Delete task"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 transition-colors disabled:opacity-40"
+                        className="p-1.5 rounded-lg text-secondary hover:text-status-danger hover:bg-status-dangerBg/60 transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-danger/70"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

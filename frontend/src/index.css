@@ -2,51 +2,159 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+html.light {
+  --bg-canvas: 244 246 248;       /* #F4F6F8 - soft neutral off-white */
+  --bg-sidebar: 248 250 251;      /* #F8FAFB - light rail surface */
+  --bg-surface: 255 255 255;      /* #FFFFFF - clean card surface */
+  --bg-elevated: 238 242 246;     /* #EEF2F6 - active/hover/elevated surface */
+  --bg-subtle: 226 232 240;       /* #E2E8F0 - track & progress backdrop */
+  --bg-input: 255 255 255;        /* #FFFFFF - input background */
+  --border-subtle: 226 232 240;   /* #E2E8F0 */
+  --border-default: 203 213 225;  /* #CBD5E1 */
+  --border-strong: 148 163 184;   /* #94A3B8 */
+  --text-primary: 15 23 42;       /* #0F172A - dark graphite */
+  --text-body: 51 65 85;          /* #334155 - readable body */
+  --text-secondary: 71 85 105;    /* #475569 - muted slate */
+  --text-muted: 100 116 139;      /* #64748B */
+  --accent-primary: 15 118 110;   /* #0F766E - accessible deep teal */
+  --accent-hover: 17 94 89;       /* #115E59 */
+  --accent-contrast: 255 255 255; /* #FFFFFF */
+  --accent-secondary: 37 99 235;  /* #2563EB */
+  --status-success: 21 128 61;    /* #15803D */
+  --status-warning: 180 83 9;     /* #B45309 */
+  --status-danger: 190 18 60;     /* #BE123C */
+  --danger-surface: 255 241 242;  /* #FFF1F2 */
+  --overlay-bg: 15 23 42;         /* #0F172A */
+  --shadow-elevated: 0 12px 28px -8px rgba(15, 23, 42, 0.14);
+}
+
+html.dark {
+  --bg-canvas: 11 17 20;          /* #0B1114 - graphite canvas */
+  --bg-sidebar: 16 27 32;         /* #101B20 - graphite sidebar */
+  --bg-surface: 16 27 32;         /* #101B20 - primary card surface */
+  --bg-elevated: 19 32 39;        /* #132027 - elevated/active surface */
+  --bg-subtle: 27 43 50;          /* #1B2B32 - track & progress backdrop */
+  --bg-input: 11 17 20;           /* #0B1114 - input background */
+  --border-subtle: 27 43 50;      /* #1B2B32 */
+  --border-default: 36 52 58;     /* #24343A */
+  --border-strong: 51 72 80;      /* #334850 */
+  --text-primary: 230 237 240;    /* #E6EDF0 */
+  --text-body: 203 213 225;       /* #CBD5E1 */
+  --text-secondary: 148 163 184;  /* #94A3B8 */
+  --text-muted: 100 116 139;      /* #64748B */
+  --accent-primary: 45 212 191;   /* #2DD4BF */
+  --accent-hover: 20 184 166;     /* #14B8A6 */
+  --accent-contrast: 11 17 20;    /* #0B1114 */
+  --accent-secondary: 96 165 250; /* #60A5FA */
+  --status-success: 74 222 128;   /* #4ADE80 */
+  --status-warning: 251 191 36;   /* #FBBF24 */
+  --status-danger: 251 113 133;   /* #FB7185 */
+  --danger-surface: 76 5 25;      /* #4C0519 */
+  --overlay-bg: 11 17 20;         /* #0B1114 */
+  --shadow-elevated: 0 12px 32px -10px rgba(0, 0, 0, 0.5);
+}
+
 @layer base {
   body {
-    background-color: #090a12;
-    color: #f8fafc;
-    font-family: 'Inter', sans-serif;
+    background-color: rgb(var(--bg-canvas));
+    color: rgb(var(--text-primary));
+    font-family: 'Inter', system-ui, sans-serif;
   }
 }
 
-/* Modern smooth scrollbars */
+/* Restrained theme-aware scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 17, 30, 0.6);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(43, 48, 92, 0.7);
+  background: rgb(var(--border-default));
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(99, 102, 241, 0.7);
+  background: rgb(var(--border-strong));
 }
 
-/* Glassmorphism custom card utilities */
-.glass-panel {
-  background: rgba(15, 17, 30, 0.78);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+/* Flat surfaces */
+.surface-card {
+  background-color: rgb(var(--bg-surface));
+  border: 1px solid rgb(var(--border-default));
 }
 
-.glass-panel-glow {
-  background: rgba(15, 17, 30, 0.82);
-  backdrop-filter: blur(16px);
-  border: 1px solid rgba(99, 102, 241, 0.22);
-  box-shadow: 0 4px 28px -4px rgba(99, 102, 241, 0.12), 0 0 15px -2px rgba(249, 115, 22, 0.06);
+.surface-elevated {
+  background-color: rgb(var(--bg-surface));
+  border: 1px solid rgb(var(--border-default));
+  box-shadow: var(--shadow-elevated);
 }
 
-.glass-panel-accent {
-  background: rgba(21, 24, 41, 0.85);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(249, 115, 22, 0.22);
-  box-shadow: 0 4px 24px -4px rgba(249, 115, 22, 0.1);
+html.dark .surface-elevated {
+  background-color: rgb(var(--bg-elevated));
+}
+
+/* Custom range slider for AudioPlayer */
+.audio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.audio-range:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.audio-range::-webkit-slider-runnable-track {
+  height: 4px;
+  background: transparent;
+  border-radius: 9999px;
+}
+
+.audio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: rgb(var(--accent-primary));
+  border: 2px solid rgb(var(--bg-surface));
+  margin-top: -4px;
+  transition: background-color 150ms ease;
+}
+
+.audio-range:hover::-webkit-slider-thumb,
+.audio-range:focus-visible::-webkit-slider-thumb {
+  background: rgb(var(--accent-hover));
+}
+
+.audio-range::-moz-range-track {
+  height: 4px;
+  background: transparent;
+  border-radius: 9999px;
+}
+
+.audio-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: rgb(var(--accent-primary));
+  border: 2px solid rgb(var(--bg-surface));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

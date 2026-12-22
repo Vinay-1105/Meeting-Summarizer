@@ -7,14 +7,32 @@ import {
   Sparkles,
   Loader2,
   Search,
-  Volume2,
   Play,
   AlertCircle,
-  RefreshCw
+  RefreshCw,
+  X
 } from 'lucide-react';
 import { resolveAudioPlaybackUrl } from '../utils/api';
+import AudioPlayer from './AudioPlayer';
 
 export const MAX_AUDIO_RETRIES = 3;
+
+function highlightTranscriptMatch(text, query) {
+  if (!query) return text;
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const parts = String(text).split(regex);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark key={idx} className="bg-accent/20 text-ink rounded px-0.5">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
 
 export default function TranscriptViewer({
   transcript,
@@ -108,53 +126,53 @@ export default function TranscriptViewer({
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
   const filteredSegments = segments.filter((seg) =>
-    seg.text.toLowerCase().includes(searchQuery.toLowerCase())
+    seg.text.toLowerCase().includes(normalizedQuery)
   );
 
   return (
-    <div className="glass-panel rounded-3xl p-5 sm:p-7 border border-obsidian-700 flex flex-col shadow-sm">
+    <div className="bg-surface rounded-xl p-5 sm:p-6 border border-line flex flex-col space-y-4">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-obsidian-700">
-        <div>
-          <div className="flex items-center space-x-2.5">
-            <span className="p-2 rounded-xl bg-indigo-500/15 text-indigo-400 border border-indigo-500/25">
-              <FileText className="w-4 h-4" />
-            </span>
-            <h3 className="text-base font-bold text-slate-100">Full Audio Transcript</h3>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-line-subtle">
+        <div className="min-w-0">
+          <div className="flex items-center space-x-2">
+            <FileText className="w-4 h-4 text-accent flex-shrink-0" />
+            <h3 className="text-base font-semibold text-ink">Full Audio Transcript</h3>
           </div>
-          <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-400 mt-1">
+          <div className="flex flex-wrap items-center gap-x-2 text-xs text-secondary mt-1 tabular-nums">
             <span>{wordCount.toLocaleString()} words</span>
-            <span>•</span>
+            <span>·</span>
             <span>~{estimatedReadTime} min read</span>
             {filename && (
               <>
-                <span>•</span>
-                <span className="truncate max-w-[180px] text-slate-300">{filename}</span>
+                <span>·</span>
+                <span className="truncate max-w-[220px] text-body">{filename}</span>
               </>
             )}
           </div>
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           {isLoading && (!segments || segments.length === 0) && (
-            <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-obsidian-900 border border-obsidian-700 text-[11px] text-indigo-300">
-              <Loader2 className="w-3 h-3 animate-spin" />
+            <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-canvas border border-line text-[11px] text-secondary">
+              <Loader2 className="w-3 h-3 animate-spin text-accent" />
               <span>Loading timestamps...</span>
             </span>
           )}
           {segments && segments.length > 0 && (
-            <div role="tablist" aria-label="Transcript view mode" className="bg-obsidian-900 rounded-xl p-0.5 border border-obsidian-700 flex text-xs">
+            <div role="tablist" aria-label="Transcript view mode" className="bg-canvas rounded-lg p-0.5 border border-line inline-flex text-xs">
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'full'}
                 onClick={() => setActiveTab('full')}
-                className={`px-3 py-1.5 rounded-lg transition-all ${activeTab === 'full'
-                    ? 'bg-indigo-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                className={`h-7 px-3 rounded-md font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                  activeTab === 'full'
+                    ? 'bg-elevated text-ink border border-line'
+                    : 'text-secondary hover:text-ink border border-transparent'
+                }`}
               >
                 Text
               </button>
@@ -163,10 +181,11 @@ export default function TranscriptViewer({
                 role="tab"
                 aria-selected={activeTab === 'segments'}
                 onClick={() => setActiveTab('segments')}
-                className={`px-3 py-1.5 rounded-lg transition-all ${activeTab === 'segments'
-                    ? 'bg-indigo-600 text-white font-medium shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                className={`h-7 px-3 rounded-md font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                  activeTab === 'segments'
+                    ? 'bg-elevated text-ink border border-line'
+                    : 'text-secondary hover:text-ink border border-transparent'
+                }`}
               >
                 Timestamps
               </button>
@@ -177,57 +196,48 @@ export default function TranscriptViewer({
             type="button"
             onClick={handleCopy}
             aria-label="Copy transcript"
-            className="p-2 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-300 hover:text-white transition-colors"
+            className="h-8 px-2.5 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink transition-colors inline-flex items-center space-x-1.5 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             title="Copy transcript"
           >
-            {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+            {copied ? <Check className="w-3.5 h-3.5 text-status-success" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
           </button>
 
           <button
             type="button"
             onClick={handleDownload}
             aria-label="Download transcript as TXT"
-            className="p-2 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-300 hover:text-white transition-colors"
+            className="h-8 px-2.5 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink transition-colors inline-flex items-center space-x-1.5 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             title="Download TXT"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">TXT</span>
           </button>
         </div>
       </div>
 
-      {/* Persisted Audio Playback Player */}
+      {/* Custom Audio Playback Player */}
       {effectiveAudioUrl ? (
-        <div className="mt-4 space-y-2">
-          <div className="p-3 rounded-2xl bg-obsidian-900/90 border border-obsidian-700 flex flex-col sm:flex-row items-center gap-3">
-            <div className="flex items-center space-x-2 text-xs text-slate-300 flex-shrink-0">
-              <Volume2 className="w-4 h-4 text-indigo-400" />
-              <span className="font-medium">Recording Playback</span>
-              {segments.length > 0 && (
-                <span className="text-[11px] text-slate-400 hidden md:inline">
-                  (Click a timestamp to jump)
-                </span>
-              )}
-            </div>
-            <audio
-              ref={audioRef}
-              controls
-              preload="metadata"
-              src={effectiveAudioUrl}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onLoadedData={handleAudioReady}
-              onCanPlay={handleAudioReady}
-              onError={handleAudioError}
-              className="w-full h-8 text-xs accent-indigo-500"
-            />
-          </div>
+        <div className="space-y-2">
+          <AudioPlayer
+            ref={audioRef}
+            src={effectiveAudioUrl}
+            preload="metadata"
+            label="Recording Playback"
+            subtitle={segments.length > 0 ? 'Click any timestamp below to seek' : null}
+            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+            onLoadedData={handleAudioReady}
+            onCanPlay={handleAudioReady}
+            onError={handleAudioError}
+          />
 
           {audioError && (
             <div
               role="alert"
-              className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2"
+              className="px-3.5 py-2.5 rounded-lg bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex flex-wrap items-center justify-between gap-2"
             >
               <div className="flex items-center space-x-2">
-                <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
                 <span>{audioError}</span>
               </div>
               {canRetryAudio && (
@@ -235,7 +245,7 @@ export default function TranscriptViewer({
                   type="button"
                   onClick={handleRetryAudio}
                   disabled={isAudioRetrying}
-                  className="px-3 py-1 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-medium inline-flex items-center space-x-1.5 disabled:opacity-50"
+                  className="px-3 py-1 rounded-md bg-status-danger/15 hover:bg-status-danger/25 border border-status-danger/35 text-ink font-medium inline-flex items-center space-x-1.5 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-status-danger/70"
                 >
                   <RefreshCw className={`w-3 h-3 ${isAudioRetrying ? 'animate-spin' : ''}`} />
                   <span>{isAudioRetrying ? 'Retrying...' : 'Retry Audio'}</span>
@@ -246,33 +256,59 @@ export default function TranscriptViewer({
         </div>
       ) : (
         audioMissing && (
-          <div className="mt-4 p-3 rounded-2xl bg-obsidian-900/70 border border-obsidian-700/80 text-xs text-slate-400 flex items-center space-x-2">
-            <AlertCircle className="w-4 h-4 flex-shrink-0 text-slate-500" />
+          <div className="px-3.5 py-2.5 rounded-lg bg-canvas/60 border border-line-subtle text-xs text-secondary flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
             <span>Audio recording is missing or unavailable for this meeting.</span>
           </div>
         )
       )}
 
-      {/* Search Bar (if segments tab active) */}
+      {/* Search Bar (when Timestamps tab active) */}
       {activeTab === 'segments' && (
-        <div className="mt-4 relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Search transcript segments..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-obsidian-900 border border-obsidian-700 rounded-xl pl-9 pr-4 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
-          />
+        <div className="flex items-center gap-3">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-secondary absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              aria-label="Search transcript segments"
+              placeholder="Search transcript segments..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full h-9 bg-input border border-line rounded-lg pl-9 pr-8 text-xs text-ink placeholder-muted focus:outline-none focus:border-accent"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear transcript search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondary hover:text-ink"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {normalizedQuery && (
+            <span className="text-[11px] text-secondary tabular-nums flex-shrink-0">
+              {filteredSegments.length} of {segments.length}
+            </span>
+          )}
         </div>
       )}
 
       {/* Transcript Body */}
-      <div className="mt-4 flex-1 overflow-y-auto max-h-[420px] pr-2 text-sm text-slate-300 leading-relaxed font-normal">
+      <div className="overflow-y-auto max-h-[460px] pr-1.5 text-sm text-body" style={{ scrollbarGutter: 'stable' }}>
         {activeTab === 'full' ? (
-          <p className="whitespace-pre-wrap selection:bg-indigo-500/25">{transcript}</p>
+          transcript ? (
+            <p className="whitespace-pre-wrap max-w-3xl leading-7 selection:bg-accent/25">
+              {transcript}
+            </p>
+          ) : (
+            <p className="text-xs text-secondary text-center py-8">
+              No transcript is available for this meeting yet.
+            </p>
+          )
         ) : (
-          <div className="space-y-2">
+          <div className="divide-y divide-line-subtle border-y border-line-subtle">
             {filteredSegments.map((seg, idx) => {
               const isPlayingSegment =
                 currentTime !== null &&
@@ -282,10 +318,10 @@ export default function TranscriptViewer({
               return (
                 <div
                   key={seg.id || idx}
-                  className={`p-3 rounded-xl border transition-colors flex items-start space-x-3 text-xs ${
+                  className={`py-2.5 px-2 transition-colors flex items-start space-x-3 text-xs sm:text-sm ${
                     isPlayingSegment
-                      ? 'bg-indigo-950/40 border-indigo-500/60'
-                      : 'bg-obsidian-900/70 border-obsidian-700/80 hover:border-obsidian-600'
+                      ? 'bg-accent/10'
+                      : 'hover:bg-elevated/40'
                   }`}
                 >
                   {effectiveAudioUrl ? (
@@ -293,40 +329,42 @@ export default function TranscriptViewer({
                       type="button"
                       onClick={() => handleSeekToSegment(seg.start)}
                       title={`Play from ${formatTimestamp(seg.start)}`}
-                      className="font-mono text-indigo-300 hover:text-white bg-indigo-500/15 hover:bg-indigo-600/40 px-2 py-0.5 rounded-md border border-indigo-500/30 flex-shrink-0 font-medium inline-flex items-center space-x-1 transition-colors"
+                      className="font-mono tabular-nums text-xs text-accent hover:text-accent-contrast bg-accent/10 hover:bg-accent px-2 py-0.5 rounded border border-accent/25 flex-shrink-0 font-medium inline-flex items-center space-x-1 transition-colors mt-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                     >
                       <Play className="w-2.5 h-2.5 fill-current" />
                       <span>{formatTimestamp(seg.start)}</span>
                     </button>
                   ) : (
-                    <span className="font-mono text-indigo-300 bg-indigo-500/15 px-2 py-0.5 rounded-md border border-indigo-500/25 flex-shrink-0 font-medium">
+                    <span className="font-mono tabular-nums text-xs text-accent bg-accent/10 px-2 py-0.5 rounded border border-accent/25 flex-shrink-0 font-medium mt-0.5">
                       {formatTimestamp(seg.start)}
                     </span>
                   )}
-                  <span className="text-slate-200 flex-1 leading-relaxed">{seg.text}</span>
+                  <span className="text-ink flex-1 leading-6 max-w-3xl">
+                    {highlightTranscriptMatch(seg.text, searchQuery.trim())}
+                  </span>
                 </div>
               );
             })}
             {filteredSegments.length === 0 && (
-              <p className="text-xs text-slate-400 text-center py-8">No matching transcript segments found.</p>
+              <p className="text-xs text-secondary text-center py-8">No matching transcript segments found.</p>
             )}
           </div>
         )}
       </div>
 
       {/* Summarize Trigger Footer */}
-      <div className="mt-6 pt-4 border-t border-obsidian-700 flex flex-col sm:flex-row items-center justify-between gap-3">
-        <div className="text-xs text-slate-400 text-center sm:text-left">
-          Powered by <span className="text-amber-400 font-medium">Groq GPT-OSS 120B</span>
+      <div className="pt-4 border-t border-line-subtle flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div className="text-xs text-secondary text-center sm:text-left">
+          Powered by <span className="text-ink font-medium">Groq GPT-OSS 120B</span>
         </div>
         <button
           type="button"
           onClick={onSummarize}
           disabled={isSummarizing || !transcript}
-          className={`w-full sm:w-auto px-5 py-2.5 rounded-xl font-medium text-xs sm:text-sm flex items-center justify-center space-x-2 transition-all shadow-lg ${
+          className={`w-full sm:w-auto h-9 px-4 rounded-lg font-semibold text-xs sm:text-sm inline-flex items-center justify-center space-x-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
             isSummarizing || !transcript
-              ? 'bg-obsidian-800 text-slate-500 cursor-not-allowed border border-obsidian-700'
-              : 'bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white shadow-indigo-500/20 active:scale-[0.98]'
+              ? 'bg-elevated text-muted cursor-not-allowed border border-line'
+              : 'bg-accent hover:bg-accent-hover text-accent-contrast'
           }`}
         >
           {isSummarizing ? (
@@ -336,7 +374,7 @@ export default function TranscriptViewer({
             </>
           ) : (
             <>
-              <Sparkles className="w-4 h-4 text-coral-300" />
+              <Sparkles className="w-4 h-4" />
               <span>Generate AI Summary</span>
             </>
           )}

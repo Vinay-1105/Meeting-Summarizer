@@ -19,7 +19,7 @@ function customRequire(id) {
   return loaded;
 }
 
-async function loadComponent(relPath) {
+async function loadModule(relPath) {
   const fullPath = path.join(frontendRoot, relPath);
   const result = await esbuild.build({
     entryPoints: [fullPath],
@@ -37,7 +37,12 @@ async function loadComponent(relPath) {
   const mod = { exports: {} };
   const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', code);
   fn(mod.exports, customRequire, mod, fullPath, path.dirname(fullPath));
-  return mod.exports.default;
+  return mod.exports;
+}
+
+async function loadComponent(relPath) {
+  const exportsObj = await loadModule(relPath);
+  return exportsObj.default;
 }
 
 test('AudioUploader advertises 25MB limit and accessible dropzone semantics', async () => {
@@ -653,4 +658,249 @@ test('AllActionItemsPage renders pagination bar and retry option on error', asyn
   assert.match(html, /Previous/);
   assert.match(html, /Next/);
   assert.match(html, /Retry/);
+});
+
+test('AudioPlayer renders custom dark controls, speed options, seek/volume sliders, and audio element', async () => {
+  const AudioPlayer = await loadComponent('src/components/AudioPlayer.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(AudioPlayer, {
+      src: 'http://localhost:5000/api/meetings/1/audio',
+      label: 'Recording Playback',
+      subtitle: 'Click any timestamp below to seek',
+    })
+  );
+  assert.match(html, /<audio/);
+  assert.match(html, /aria-label="Play audio"/);
+  assert.match(html, /aria-label="Seek audio position"/);
+  assert.match(html, /aria-label="Audio volume"/);
+  assert.match(html, /aria-label="Mute audio"/);
+  assert.match(html, /1×/);
+  assert.match(html, /1\.25×/);
+  assert.match(html, /1\.5×/);
+  assert.match(html, /2×/);
+});
+
+test('MeetwiseBrand renders brand SVG mark, wordmark, and tagline cleanly', async () => {
+  const MeetwiseBrandModule = await loadComponent('src/components/MeetwiseBrand.jsx');
+  const MeetwiseBrand = MeetwiseBrandModule;
+
+  const fullHtml = renderToStaticMarkup(
+    React.createElement(MeetwiseBrand, { showWordmark: true, showTagline: true })
+  );
+  assert.match(fullHtml, /<svg/);
+  assert.match(fullHtml, /Meetwise/);
+  assert.match(fullHtml, /Meetings, made actionable\./);
+
+  const iconOnlyHtml = renderToStaticMarkup(
+    React.createElement(MeetwiseBrand, { showWordmark: false, showTagline: false })
+  );
+  assert.match(iconOnlyHtml, /<svg/);
+  assert.doesNotMatch(iconOnlyHtml, />Meetwise</);
+});
+
+test('Navbar uses Meetwise branding in expanded and collapsed states without stale branding', async () => {
+  const Navbar = await loadComponent('src/components/Navbar.jsx');
+
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(Navbar, {
+      activeView: 'workspace',
+      onNavigateView: () => {},
+      pendingActionItemsCount: 4,
+      isCollapsed: false,
+      onToggleCollapse: () => {},
+      onReset: () => {},
+    })
+  );
+  assert.match(expandedHtml, /Meetwise/);
+  assert.match(expandedHtml, /Meetings, made actionable\./);
+  assert.doesNotMatch(expandedHtml, /Meeting Assistant/);
+
+  const collapsedHtml = renderToStaticMarkup(
+    React.createElement(Navbar, {
+      activeView: 'analytics',
+      onNavigateView: () => {},
+      pendingActionItemsCount: 2,
+      isCollapsed: true,
+      onToggleCollapse: () => {},
+      onReset: () => {},
+    })
+  );
+  assert.match(collapsedHtml, /title="Meetwise — Meetings, made actionable\."/);
+  assert.match(collapsedHtml, /title="Analytics"/);
+  assert.match(collapsedHtml, /title="All Action Items \(2 pending\)"/);
+});
+
+test('MeetingHistory groups meetings into dynamic IST date sections and renders library controls', async () => {
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+  const referenceDate = new Date('2026-12-22T06:30:00Z'); // Tuesday Dec 22, 2026 12:00 IST
+
+  const html = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        { id: 1, filename: 'Today_Sync.mp3', status: 'summarized', created_at: '2026-12-22T05:00:00Z', has_summary: true },
+        { id: 2, filename: 'Yesterday_Call.wav', status: 'transcribed', created_at: '2026-12-21T08:00:00Z', has_transcript: true },
+        { id: 3, filename: 'Archive_Brief.m4a', status: 'summarized', created_at: '2025-01-10T09:00:00Z', has_summary: true },
+        { id: 4, filename: 'No_Date.mp3', status: 'uploaded', created_at: null },
+      ],
+      recentlyOpenedIds: [2],
+      referenceDate,
+      activeMeetingId: 1,
+      onSelectMeeting: () => {},
+      onDeleteMeeting: () => {},
+    })
+  );
+  assert.match(html, />Today</);
+  assert.match(html, />Yesterday</);
+  assert.match(html, />Older</);
+  assert.match(html, />Undated</);
+  assert.match(html, /Recently Opened/);
+  assert.match(html, /aria-label="Search meeting history"/);
+  assert.match(html, /aria-label="Filter by processing status"/);
+  assert.match(html, /aria-label="Sort loaded meetings"/);
+  assert.match(html, /View all/);
+  assert.match(html, /aria-expanded="true"/);
+  assert.match(html, /Today_Sync\.mp3/);
+  assert.match(html, /Yesterday_Call\.wav/);
+  assert.match(html, /Archive_Brief\.m4a/);
+  assert.match(html, /No_Date\.mp3/);
+});
+
+test('dateGrouping classifies all 8 groups, month/year transitions, leap years, IST boundary, and invalid timestamps', async () => {
+  const { classifyMeetingDateGroup, groupMeetingsByDate } = await loadModule('src/utils/dateGrouping.js');
+
+  // Fixed clock: Thursday, December 24, 2026 12:00:00 IST (06:30 UTC)
+  // Mon-Sun This Week: Dec 21 - Dec 27; Last Week: Dec 14 - Dec 20
+  const ref = new Date('2026-12-24T06:30:00Z');
+  assert.equal(classifyMeetingDateGroup('2026-12-24T01:00:00Z', ref), 'today');
+  assert.equal(classifyMeetingDateGroup('2026-12-23T09:00:00Z', ref), 'yesterday');
+  assert.equal(classifyMeetingDateGroup('2026-12-21T09:00:00Z', ref), 'this_week');
+  assert.equal(classifyMeetingDateGroup('2026-12-20T09:00:00Z', ref), 'last_week');
+  assert.equal(classifyMeetingDateGroup('2026-12-14T09:00:00Z', ref), 'last_week');
+  assert.equal(classifyMeetingDateGroup('2026-12-05T09:00:00Z', ref), 'earlier_this_month');
+  assert.equal(classifyMeetingDateGroup('2026-11-18T09:00:00Z', ref), 'last_month');
+  assert.equal(classifyMeetingDateGroup('2026-06-15T09:00:00Z', ref), 'earlier_this_year');
+  assert.equal(classifyMeetingDateGroup('2025-11-10T09:00:00Z', ref), 'older');
+  assert.equal(classifyMeetingDateGroup(null, ref), 'undated');
+  assert.equal(classifyMeetingDateGroup('not-a-timestamp', ref), 'undated');
+
+  // Asia/Kolkata boundary: 2026-12-23T18:35:00Z is 2026-12-24 00:05 IST -> Today;
+  // 2026-12-23T18:25:00Z is 2026-12-23 23:55 IST -> Yesterday
+  assert.equal(classifyMeetingDateGroup('2026-12-23T18:35:00Z', ref), 'today');
+  assert.equal(classifyMeetingDateGroup('2026-12-23T18:25:00Z', ref), 'yesterday');
+
+  // Month + Year transition: Thursday Jan 15, 2026 IST -> Dec 20, 2025 is Last Month; Nov 2025 is Older
+  const janRef = new Date('2026-01-15T06:30:00Z');
+  assert.equal(classifyMeetingDateGroup('2025-12-20T09:00:00Z', janRef), 'last_month');
+  assert.equal(classifyMeetingDateGroup('2025-11-20T09:00:00Z', janRef), 'older');
+
+  // Cross-month Last Week: Monday March 2, 2026 -> Feb 23, 2026 is Last Week
+  const marRef = new Date('2026-03-02T06:30:00Z');
+  assert.equal(classifyMeetingDateGroup('2026-03-01T09:00:00Z', marRef), 'yesterday');
+  assert.equal(classifyMeetingDateGroup('2026-02-23T09:00:00Z', marRef), 'last_week');
+  assert.equal(classifyMeetingDateGroup('2026-02-20T09:00:00Z', marRef), 'last_month');
+
+  // Leap year transition: Friday March 1, 2024 IST -> Feb 29, 2024 is Yesterday
+  const leapRef = new Date('2024-03-01T06:30:00Z');
+  assert.equal(classifyMeetingDateGroup('2024-02-29T09:00:00Z', leapRef), 'yesterday');
+
+  // Empty groups are omitted from groupMeetingsByDate
+  const groups = groupMeetingsByDate(
+    [
+      { id: 1, created_at: '2026-12-24T04:00:00Z' },
+      { id: 2, created_at: '2025-05-01T04:00:00Z' },
+    ],
+    { referenceDate: ref }
+  );
+  assert.deepEqual(groups.map((g) => g.label), ['Today', 'Older']);
+});
+
+test('theme utilities handle Light, Dark, System resolution, persistence, errors, and document classes', async () => {
+  const {
+    THEME_STORAGE_KEY,
+    getStoredThemePreference,
+    saveThemePreference,
+    resolveEffectiveTheme,
+    applyThemeToDocument,
+    subscribeSystemThemeChange,
+  } = await loadModule('src/utils/theme.js');
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+  };
+
+  assert.equal(getStoredThemePreference(mockStorage), 'system');
+  assert.equal(saveThemePreference('light', mockStorage), true);
+  assert.equal(store.get(THEME_STORAGE_KEY), 'light');
+  assert.equal(getStoredThemePreference(mockStorage), 'light');
+  assert.equal(saveThemePreference('dark', mockStorage), true);
+  assert.equal(getStoredThemePreference(mockStorage), 'dark');
+
+  // Storage error fallback never crashes
+  const failingStorage = {
+    getItem: () => { throw new Error('blocked'); },
+    setItem: () => { throw new Error('quota'); },
+  };
+  assert.equal(getStoredThemePreference(failingStorage), 'system');
+  assert.equal(saveThemePreference('dark', failingStorage), false);
+
+  // Resolution across modes
+  assert.equal(resolveEffectiveTheme('light', true), 'light');
+  assert.equal(resolveEffectiveTheme('dark', false), 'dark');
+  assert.equal(resolveEffectiveTheme('system', true), 'dark');
+  assert.equal(resolveEffectiveTheme('system', false), 'light');
+
+  // Document class & dataset updates
+  const classes = new Set();
+  const mockDoc = {
+    documentElement: {
+      dataset: {},
+      style: {},
+      classList: {
+        toggle: (cls, force) => (force ? classes.add(cls) : classes.delete(cls)),
+      },
+    },
+  };
+  applyThemeToDocument('light', mockDoc);
+  assert.equal(classes.has('light'), true);
+  assert.equal(classes.has('dark'), false);
+  assert.equal(mockDoc.documentElement.dataset.theme, 'light');
+
+  applyThemeToDocument('dark', mockDoc);
+  assert.equal(classes.has('dark'), true);
+  assert.equal(classes.has('light'), false);
+  assert.equal(mockDoc.documentElement.dataset.theme, 'dark');
+
+  // System preference change subscription
+  let listener = null;
+  let notified = null;
+  const mockWin = {
+    matchMedia: () => ({
+      matches: false,
+      addEventListener: (_ev, fn) => { listener = fn; },
+      removeEventListener: () => { listener = null; },
+    }),
+  };
+  const unsubscribe = subscribeSystemThemeChange((val) => { notified = val; }, mockWin);
+  listener({ matches: true });
+  assert.equal(notified, true);
+  unsubscribe();
+  assert.equal(listener, null);
+});
+
+test('ThemeSelector renders accessible Light, Dark, and System radio buttons', async () => {
+  const ThemeSelector = await loadComponent('src/components/ThemeSelector.jsx');
+  const html = renderToStaticMarkup(
+    React.createElement(ThemeSelector, {
+      themeMode: 'light',
+      effectiveTheme: 'light',
+      onChangeTheme: () => {},
+    })
+  );
+  assert.match(html, /role="radiogroup"/);
+  assert.match(html, /aria-label="Light theme"/);
+  assert.match(html, /aria-label="Dark theme"/);
+  assert.match(html, /aria-label="System theme"/);
+  assert.match(html, /aria-checked="true"/);
 });

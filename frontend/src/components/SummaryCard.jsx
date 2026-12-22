@@ -2,19 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
   Sparkles,
-  ShieldCheck,
-  FileText,
   Copy,
   Check,
   Download,
   ChevronDown,
-  MessageSquare,
-  Compass,
-  BookmarkCheck,
   Loader2,
   RefreshCw,
   Mail,
   FileType,
+  FileText,
   AlertCircle
 } from 'lucide-react';
 
@@ -26,22 +22,22 @@ export const SUMMARY_STYLES = [
 ];
 
 const markdownComponents = {
-  p: ({ children }) => <p className="mb-3 last:mb-0 leading-relaxed text-slate-300">{children}</p>,
-  strong: ({ children }) => <strong className="font-semibold text-slate-100">{children}</strong>,
-  em: ({ children }) => <em className="text-indigo-300 italic">{children}</em>,
-  ul: ({ children }) => <ul className="list-disc list-outside pl-5 space-y-2 my-2.5">{children}</ul>,
-  ol: ({ children }) => <ol className="list-decimal list-outside pl-5 space-y-2 my-2.5">{children}</ol>,
-  li: ({ children }) => <li className="text-slate-300 leading-relaxed pl-1">{children}</li>,
-  h1: ({ children }) => <h1 className="text-base font-bold text-white mt-3 mb-1.5">{children}</h1>,
-  h2: ({ children }) => <h2 className="text-sm font-bold text-white mt-3 mb-1.5">{children}</h2>,
-  h3: ({ children }) => <h3 className="text-xs font-semibold text-slate-200 mt-2 mb-1">{children}</h3>,
+  p: ({ children }) => <p className="mb-3 last:mb-0 leading-7 text-body">{children}</p>,
+  strong: ({ children }) => <strong className="font-semibold text-ink">{children}</strong>,
+  em: ({ children }) => <em className="text-secondary italic">{children}</em>,
+  ul: ({ children }) => <ul className="list-disc list-outside pl-5 space-y-1.5 my-2.5">{children}</ul>,
+  ol: ({ children }) => <ol className="list-decimal list-outside pl-5 space-y-1.5 my-2.5">{children}</ol>,
+  li: ({ children }) => <li className="text-body leading-6 pl-0.5">{children}</li>,
+  h1: ({ children }) => <h1 className="text-base font-semibold text-ink mt-4 mb-1.5">{children}</h1>,
+  h2: ({ children }) => <h2 className="text-sm font-semibold text-ink mt-3.5 mb-1.5">{children}</h2>,
+  h3: ({ children }) => <h3 className="text-xs font-semibold text-ink mt-3 mb-1">{children}</h3>,
   blockquote: ({ children }) => (
-    <blockquote className="border-l-4 border-indigo-500/60 pl-3.5 py-1.5 my-2.5 text-slate-300 italic bg-indigo-950/20 rounded-r-xl">
+    <blockquote className="border-l-4 border-accent/60 pl-3.5 py-1.5 my-3 text-body italic bg-canvas/70 rounded-r-lg">
       {children}
     </blockquote>
   ),
   code: ({ children }) => (
-    <code className="font-mono text-xs bg-obsidian-850 text-indigo-300 px-1.5 py-0.5 rounded-md border border-obsidian-700">
+    <code className="font-mono text-xs bg-elevated text-accent px-1.5 py-0.5 rounded border border-line">
       {children}
     </code>
   )
@@ -157,76 +153,68 @@ export default function SummaryCard({
     const lower = title.toLowerCase();
     if (lower.includes('summary') || lower.includes('overview')) {
       return {
-        icon: <BookmarkCheck className="w-5 h-5 text-indigo-400" />,
-        color: 'text-indigo-200',
-        bg: 'bg-gradient-to-br from-indigo-950/30 via-obsidian-900 to-obsidian-900 border-indigo-500/35 shadow-lg shadow-indigo-950/30',
         isCollapsible: false,
         badge: `${activeStyleMeta.label} Brief`,
+        accentBorder: 'border-l-2 border-accent/80 pl-4',
+        badgeStyle: 'text-accent',
       };
     }
     if (lower.includes('decision')) {
       return {
-        icon: <ShieldCheck className="w-5 h-5 text-amber-400" />,
-        color: 'text-amber-300',
-        bg: 'bg-gradient-to-br from-amber-950/20 via-obsidian-900 to-obsidian-900 border-amber-500/35 shadow-lg shadow-amber-950/20',
         isCollapsible: false,
-        badge: 'Key Decisions',
+        badge: 'Decisions',
+        accentBorder: 'border-l-2 border-status-warning/70 pl-4',
+        badgeStyle: 'text-status-warning',
       };
     }
     if (lower.includes('discussion') || lower.includes('highlight') || lower.includes('topic') || lower.includes('architecture') || lower.includes('impact') || lower.includes('theme')) {
       return {
-        icon: <MessageSquare className="w-5 h-5 text-violet-400" />,
-        color: 'text-violet-300',
-        bg: 'bg-obsidian-900/70 border-obsidian-700 hover:border-obsidian-600',
         isCollapsible: true,
         badge: 'Discussion',
+        accentBorder: '',
+        badgeStyle: 'text-secondary',
       };
     }
     if (lower.includes('next step') || lower.includes('follow')) {
       return {
-        icon: <Compass className="w-5 h-5 text-coral-400" />,
-        color: 'text-coral-300',
-        bg: 'bg-obsidian-900/70 border-obsidian-700 hover:border-obsidian-600',
         isCollapsible: true,
         badge: 'Follow-ups',
+        accentBorder: '',
+        badgeStyle: 'text-secondary',
       };
     }
 
     return {
-      icon: <FileText className="w-5 h-5 text-slate-400" />,
-      color: 'text-slate-200',
-      bg: 'bg-obsidian-900/70 border-obsidian-700',
       isCollapsible: false,
       badge: 'Notes',
+      accentBorder: '',
+      badgeStyle: 'text-secondary',
     };
   };
 
   return (
-    <div className="glass-panel-glow rounded-3xl p-5 sm:p-8 border border-indigo-500/30 flex flex-col space-y-5">
-      {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-obsidian-700">
-        <div className="flex items-center space-x-3">
-          <div className="p-2.5 rounded-2xl bg-gradient-to-tr from-indigo-600/30 to-coral-500/20 text-indigo-300 border border-indigo-500/30 shadow-md">
-            <Sparkles className="w-6 h-6 text-indigo-400" />
-          </div>
-          <div>
-            <h2 className="text-xl font-bold text-white tracking-tight">Meeting Synthesis & Decisions</h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Structured summary powered by <span className="text-indigo-300 font-mono">openai/gpt-oss-120b</span>
-            </p>
-          </div>
+    <div className="bg-surface rounded-xl p-5 sm:p-6 border border-line flex flex-col space-y-5">
+      {/* Top Header & Action Group */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-line-subtle">
+        <div>
+          <h2 className="text-base sm:text-lg font-semibold text-ink tracking-tight">
+            Meeting Synthesis & Decisions
+          </h2>
+          <p className="text-xs text-secondary mt-0.5">
+            Structured summary powered by <span className="font-mono text-body">openai/gpt-oss-120b</span>
+          </p>
         </div>
 
-        {/* Action buttons */}
-        <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+        {/* Grouped Action Controls */}
+        <div className="flex flex-wrap items-center gap-2">
           {onOpenFollowUpEmail && activeSummaryText && (
             <button
               type="button"
               onClick={onOpenFollowUpEmail}
               disabled={isSummarizing}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600/25 to-coral-500/20 hover:from-indigo-600/35 hover:to-coral-500/30 border border-indigo-500/40 text-indigo-100 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-50"
+              className="h-8 px-3 rounded-lg bg-accent/10 hover:bg-accent/20 border border-accent/35 text-accent text-xs font-medium transition-colors duration-150 inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
-              <Mail className="w-3.5 h-3.5 text-coral-400" />
+              <Mail className="w-3.5 h-3.5" />
               <span>{hasEmailDraft ? 'View Follow-up Email' : 'Generate Follow-up Email'}</span>
             </button>
           )}
@@ -237,9 +225,9 @@ export default function SummaryCard({
               onClick={() => onGenerateSummary(summaryType, true)}
               disabled={isSummarizing}
               title={`Regenerate ${activeStyleMeta.label} summary`}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-indigo-300 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-50"
+              className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs font-medium transition-colors duration-150 inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSummarizing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${isSummarizing ? 'animate-spin text-accent' : ''}`} />
               <span>Regenerate</span>
             </button>
           )}
@@ -248,9 +236,9 @@ export default function SummaryCard({
             type="button"
             onClick={handleCopy}
             disabled={!activeSummaryText}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-40"
+            className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs font-medium transition-colors duration-150 inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
           >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-slate-300" />}
+            {copied ? <Check className="w-3.5 h-3.5 text-status-success" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copied ? 'Copied' : 'Copy MD'}</span>
           </button>
 
@@ -261,22 +249,28 @@ export default function SummaryCard({
               aria-expanded={exportMenuOpen}
               onClick={() => setExportMenuOpen((prev) => !prev)}
               disabled={!activeSummaryText || Boolean(exportingFormat)}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-obsidian-850 hover:bg-obsidian-700 border border-obsidian-700 text-slate-200 text-xs font-medium transition-all active:scale-95 shadow-sm disabled:opacity-40"
+              className="h-8 px-3 rounded-lg bg-canvas hover:bg-elevated border border-line text-body hover:text-ink text-xs font-medium transition-colors duration-150 inline-flex items-center space-x-1.5 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               {exportingFormat === 'pdf' || exportingFormat === 'docx' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
               ) : (
-                <Download className="w-3.5 h-3.5 text-slate-300" />
+                <Download className="w-3.5 h-3.5" />
               )}
-              <span>{exportingFormat === 'pdf' ? 'Exporting PDF...' : exportingFormat === 'docx' ? 'Exporting DOCX...' : 'Export'}</span>
-              <ChevronDown className="w-3 h-3 text-slate-400" />
+              <span>
+                {exportingFormat === 'pdf'
+                  ? 'Exporting PDF...'
+                  : exportingFormat === 'docx'
+                  ? 'Exporting DOCX...'
+                  : 'Export'}
+              </span>
+              <ChevronDown className="w-3 h-3 text-secondary" />
             </button>
 
             {exportMenuOpen && (
               <div
                 role="menu"
                 aria-label="Summary export options"
-                className="absolute right-0 mt-2 w-48 rounded-2xl bg-obsidian-900 border border-obsidian-700 shadow-2xl p-1.5 z-30 space-y-1"
+                className="absolute right-0 mt-1.5 w-48 rounded-xl surface-elevated p-1.5 z-30 space-y-0.5"
               >
                 {onExportPdf && (
                   <button
@@ -287,9 +281,9 @@ export default function SummaryCard({
                       setExportMenuOpen(false);
                       onExportPdf(summaryType);
                     }}
-                    className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors disabled:opacity-50"
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs text-ink hover:bg-elevated flex items-center space-x-2 transition-colors disabled:opacity-50"
                   >
-                    <FileType className="w-3.5 h-3.5 text-rose-400" />
+                    <FileType className="w-3.5 h-3.5 text-status-danger" />
                     <span>Download PDF</span>
                   </button>
                 )}
@@ -303,9 +297,9 @@ export default function SummaryCard({
                       setExportMenuOpen(false);
                       onExportDocx(summaryType);
                     }}
-                    className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors disabled:opacity-50"
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs text-ink hover:bg-elevated flex items-center space-x-2 transition-colors disabled:opacity-50"
                   >
-                    <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                    <FileText className="w-3.5 h-3.5 text-accent-secondary" />
                     <span>Download DOCX</span>
                   </button>
                 )}
@@ -317,9 +311,9 @@ export default function SummaryCard({
                     setExportMenuOpen(false);
                     handleDownload();
                   }}
-                  className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-200 hover:bg-obsidian-800 flex items-center space-x-2 transition-colors"
+                  className="w-full text-left px-3 py-2 rounded-lg text-xs text-ink hover:bg-elevated flex items-center space-x-2 transition-colors"
                 >
-                  <Download className="w-3.5 h-3.5 text-slate-400" />
+                  <Download className="w-3.5 h-3.5 text-secondary" />
                   <span>Download Markdown</span>
                 </button>
               </div>
@@ -329,16 +323,16 @@ export default function SummaryCard({
       </div>
 
       {exportError && (
-        <div role="alert" className="p-3 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-rose-300 text-xs flex items-center space-x-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+        <div role="alert" className="px-3.5 py-2.5 rounded-lg bg-status-dangerBg border border-status-danger/35 text-status-danger text-xs flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0" />
           <span>{exportError}</span>
         </div>
       )}
 
       {/* Summary Type Selector */}
       {onSelectSummaryType && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-1">
+          <span className="text-[11px] font-medium uppercase tracking-wider text-secondary">
             Summary Perspective
           </span>
           <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Summary perspective">
@@ -352,16 +346,16 @@ export default function SummaryCard({
                   role="tab"
                   aria-selected={isSelected}
                   onClick={() => onSelectSummaryType(style.id)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all flex items-center space-x-1.5 ${
+                  className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 inline-flex items-center space-x-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                     isSelected
-                      ? 'bg-indigo-600/30 border-indigo-400 text-white shadow-sm'
-                      : 'bg-obsidian-900/80 border-obsidian-700 text-slate-400 hover:text-slate-200 hover:border-obsidian-600'
+                      ? 'bg-elevated border-accent text-ink'
+                      : 'bg-canvas border-line text-secondary hover:text-ink hover:border-line-strong'
                   }`}
                 >
                   <span>{style.label}</span>
                   {isSaved && (
                     <span
-                      className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-coral-400' : 'bg-emerald-400/80'}`}
+                      className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-accent' : 'bg-status-success'}`}
                       aria-hidden="true"
                     />
                   )}
@@ -374,11 +368,11 @@ export default function SummaryCard({
 
       {/* Selected Style Content or Generate Prompt */}
       {!activeSummaryText ? (
-        <div className="rounded-2xl border border-obsidian-700 bg-obsidian-900/50 p-8 text-center flex flex-col items-center space-y-3">
-          <p className="text-sm font-semibold text-slate-200">
+        <div className="rounded-xl border border-line-subtle bg-canvas/50 p-8 text-center flex flex-col items-center space-y-3">
+          <p className="text-sm font-semibold text-ink">
             No {activeStyleMeta.label} summary generated for this meeting yet
           </p>
-          <p className="text-xs text-slate-400 max-w-md">
+          <p className="text-xs text-secondary max-w-md leading-relaxed">
             Generate a {activeStyleMeta.label.toLowerCase()} briefing tailored from the persisted meeting transcript without losing your existing summaries or edited action items.
           </p>
           {onGenerateSummary && (
@@ -386,16 +380,16 @@ export default function SummaryCard({
               type="button"
               onClick={() => onGenerateSummary(summaryType, false)}
               disabled={isSummarizing}
-              className="mt-1 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 via-violet-600 to-coral-500 hover:from-indigo-500 hover:to-coral-400 text-white text-xs sm:text-sm font-medium transition-all shadow-md shadow-indigo-500/20 flex items-center space-x-2 disabled:opacity-60"
+              className="mt-1 h-9 px-4 rounded-lg bg-accent hover:bg-accent-hover text-accent-contrast text-xs font-semibold transition-colors inline-flex items-center space-x-1.5 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
             >
               {isSummarizing ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   <span>Generating {activeStyleMeta.label} Summary...</span>
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-4 h-4 text-coral-300" />
+                  <Sparkles className="w-3.5 h-3.5" />
                   <span>Generate {activeStyleMeta.label} Summary</span>
                 </>
               )}
@@ -403,7 +397,7 @@ export default function SummaryCard({
           )}
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="divide-y divide-line-subtle border-t border-line-subtle">
           {summarySections.map((section, sIdx) => {
             const sectionContent = section.lines.join('\n').trim();
             if (!sectionContent && section.title === 'Overview') return null;
@@ -413,40 +407,31 @@ export default function SummaryCard({
 
             if (meta.isCollapsible) {
               return (
-                <div
-                  key={sIdx}
-                  className={`rounded-2xl border transition-all overflow-hidden ${meta.bg}`}
-                >
+                <div key={sIdx} className="py-1">
                   <button
                     type="button"
                     aria-expanded={isExpanded}
                     onClick={() => toggleSection(sIdx)}
-                    className="w-full p-4 sm:p-5 flex items-center justify-between text-left transition-colors hover:bg-obsidian-800/40 select-none"
+                    className="w-full py-3.5 px-2.5 rounded-lg flex items-center justify-between text-left hover:bg-elevated/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                   >
-                    <div className="flex items-center space-x-3">
-                      <div className="p-1.5 rounded-lg bg-obsidian-800 border border-obsidian-700">
-                        {meta.icon}
-                      </div>
-                      <div>
-                        <h3 className={`text-sm sm:text-base font-bold tracking-tight ${meta.color}`}>
-                          {section.title}
-                        </h3>
-                        <span className="text-[11px] text-slate-400 font-normal">
-                          {isExpanded ? 'Expanded details' : 'Click to reveal full discussion notes'}
-                        </span>
-                      </div>
+                    <div className="min-w-0 pr-3">
+                      <h3 className="text-sm font-semibold text-ink tracking-tight">
+                        {section.title}
+                      </h3>
+                      <span className="text-[11px] text-secondary">
+                        {isExpanded ? 'Click to collapse section' : 'Click to expand notes'}
+                      </span>
                     </div>
 
-                    <div className="flex items-center space-x-2 text-slate-400">
-                      <div className={`p-1.5 rounded-lg bg-obsidian-800/80 text-slate-400 border border-obsidian-700 transition-transform duration-200 ${isExpanded ? 'rotate-180 text-indigo-400' : ''
-                        }`}>
-                        <ChevronDown className="w-4 h-4" />
-                      </div>
-                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-secondary flex-shrink-0 transition-transform duration-150 ${
+                        isExpanded ? 'rotate-180 text-accent' : ''
+                      }`}
+                    />
                   </button>
 
                   {isExpanded && (
-                    <div className="px-5 pb-5 pt-2 border-t border-obsidian-700 text-xs sm:text-sm text-slate-300 leading-relaxed animate-fade-in">
+                    <div className="px-2.5 pb-4 pt-1 text-sm max-w-3xl animate-fade-in">
                       <ReactMarkdown components={markdownComponents}>
                         {sectionContent}
                       </ReactMarkdown>
@@ -457,30 +442,24 @@ export default function SummaryCard({
             }
 
             return (
-              <div
-                key={sIdx}
-                className={`p-5 sm:p-6 rounded-2xl border transition-all ${meta.bg}`}
-              >
-                <div className="flex items-center justify-between mb-3.5">
-                  <div className="flex items-center space-x-2.5">
-                    <div className="p-1.5 rounded-lg bg-obsidian-800 border border-obsidian-700">
-                      {meta.icon}
-                    </div>
-                    <h3 className={`text-base font-bold tracking-tight ${meta.color}`}>
+              <section key={sIdx} className="py-5 first:pt-4">
+                <div className={meta.accentBorder}>
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h3 className="text-sm sm:text-base font-semibold text-ink tracking-tight">
                       {section.title}
                     </h3>
+                    <span className={`text-[11px] font-medium uppercase tracking-wider flex-shrink-0 ${meta.badgeStyle}`}>
+                      {meta.badge}
+                    </span>
                   </div>
-                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-obsidian-800/80 text-slate-400 border border-obsidian-700">
-                    {meta.badge}
-                  </span>
-                </div>
 
-                <div className="text-xs sm:text-sm text-slate-300 leading-relaxed pl-0.5">
-                  <ReactMarkdown components={markdownComponents}>
-                    {sectionContent}
-                  </ReactMarkdown>
+                  <div className="text-sm max-w-3xl">
+                    <ReactMarkdown components={markdownComponents}>
+                      {sectionContent}
+                    </ReactMarkdown>
+                  </div>
                 </div>
-              </div>
+              </section>
             );
           })}
         </div>
