@@ -13,6 +13,7 @@ import {
   X
 } from 'lucide-react';
 import { resolveAudioPlaybackUrl } from '../utils/api';
+import { findTargetSegmentIndex } from '../utils/meetingIntelligence';
 import AudioPlayer from './AudioPlayer';
 
 export const MAX_AUDIO_RETRIES = 3;
@@ -43,17 +44,29 @@ export default function TranscriptViewer({
   isLoading = false,
   filename,
   displayTitle = null,
+  seekRequest = null,
   onSummarize,
   isSummarizing
 }) {
   const [copied, setCopied] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState('full');
-  const [currentTime, setCurrentTime] = useState(null);
+  const [activeTab, setActiveTab] = useState(() =>
+    seekRequest && Array.isArray(segments) && segments.length > 0 ? 'segments' : 'full'
+  );
+  const [currentTime, setCurrentTime] = useState(() =>
+    seekRequest && seekRequest.seconds !== null && seekRequest.seconds !== undefined && Number.isFinite(Number(seekRequest.seconds))
+      ? Math.max(0, Number(seekRequest.seconds))
+      : null
+  );
+  const [highlightedSegmentIndex, setHighlightedSegmentIndex] = useState(() =>
+    seekRequest ? findTargetSegmentIndex(segments, seekRequest.seconds, seekRequest.quote) : -1
+  );
   const [audioRetryCount, setAudioRetryCount] = useState(0);
   const [audioError, setAudioError] = useState(initialAudioError);
   const [isAudioRetrying, setIsAudioRetrying] = useState(false);
   const audioRef = useRef(null);
+  const segmentRefs = useRef({});
+  const lastHandledSeekNonceRef = useRef(null);
 
   useEffect(() => {
     setAudioRetryCount(0);
@@ -63,6 +76,66 @@ export default function TranscriptViewer({
 
   const effectiveAudioUrl = resolveAudioPlaybackUrl(audioUrl, audioRetryCount);
   const canRetryAudio = Boolean(audioUrl) && audioRetryCount < MAX_AUDIO_RETRIES;
+
+  useEffect(() => {
+    if (!seekRequest) return undefined;
+    const seekNonce = seekRequest.nonce ?? `${seekRequest.seconds ?? ''}:${seekRequest.quote ?? ''}`;
+    if (lastHandledSeekNonceRef.current === seekNonce) return undefined;
+    lastHandledSeekNonceRef.current = seekNonce;
+
+    const targetSeconds =
+      seekRequest.seconds !== null &&
+      seekRequest.seconds !== undefined &&
+      Number.isFinite(Number(seekRequest.seconds))
+        ? Math.max(0, Number(seekRequest.seconds))
+        : null;
+
+    const targetIdx = findTargetSegmentIndex(segments, targetSeconds, seekRequest.quote);
+    if (Array.isArray(segments) && segments.length > 0) {
+      setSearchQuery('');
+      setActiveTab('segments');
+      setHighlightedSegmentIndex(targetIdx);
+      if (targetSeconds !== null) {
+        setCurrentTime(targetSeconds);
+      } else if (targetIdx >= 0) {
+        setCurrentTime(Math.max(0, Number(segments[targetIdx]?.start || 0)));
+      }
+    }
+
+    const scrollTimer = setTimeout(() => {
+      if (targetIdx >= 0) {
+        segmentRefs.current[targetIdx]?.scrollIntoView?.({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }
+    }, 30);
+
+    const audioEl = audioRef.current;
+    let cleanupLoadedListener = null;
+    if (audioEl && effectiveAudioUrl && targetSeconds !== null) {
+      const performAudioSeek = () => {
+        try {
+          audioEl.currentTime = targetSeconds;
+          audioEl.play?.().catch?.(() => {});
+        } catch {
+          // Ignore seek failures if media element cannot seek yet
+        }
+      };
+
+      if (Number(audioEl.readyState) >= 1) {
+        performAudioSeek();
+      } else if (audioEl.addEventListener) {
+        audioEl.addEventListener('loadedmetadata', performAudioSeek, { once: true });
+        cleanupLoadedListener = () => audioEl.removeEventListener('loadedmetadata', performAudioSeek);
+      }
+    }
+
+    return () => {
+      clearTimeout(scrollTimer);
+      cleanupLoadedListener?.();
+    };
+  }, [seekRequest, segments, effectiveAudioUrl]);
 
   const handleCopy = async () => {
     if (!transcript) return;
@@ -319,16 +392,27 @@ export default function TranscriptViewer({
         ) : (
           <div className="divide-y divide-line-subtle">
             {filteredSegments.map((seg, idx) => {
+              const originalIndex = normalizedQuery ? segments.indexOf(seg) : idx;
               const isPlayingSegment =
                 currentTime !== null &&
                 currentTime >= Number(seg.start || 0) &&
                 currentTime < Number(seg.end || seg.start + 1);
+              const isCitationTarget =
+                highlightedSegmentIndex >= 0 && originalIndex === highlightedSegmentIndex;
 
               return (
                 <div
                   key={seg.id || idx}
+                  ref={(el) => {
+                    if (originalIndex >= 0) {
+                      segmentRefs.current[originalIndex] = el;
+                    }
+                  }}
+                  data-highlighted-segment={isCitationTarget ? 'true' : undefined}
                   className={`py-2.5 px-2 transition-colors flex items-start gap-3 min-w-0 text-xs sm:text-sm ${
-                    isPlayingSegment
+                    isCitationTarget
+                      ? 'bg-accent/15 border-l-2 border-accent'
+                      : isPlayingSegment
                       ? 'bg-accent/10'
                       : 'hover:bg-elevated/40'
                   }`}

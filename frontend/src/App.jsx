@@ -4,6 +4,7 @@ import AudioUploader from './components/AudioUploader';
 import TranscriptViewer from './components/TranscriptViewer';
 import SummaryCard from './components/SummaryCard';
 import ActionItemsViewer from './components/ActionItemsViewer';
+import MeetingIntelligencePanel from './components/MeetingIntelligencePanel';
 import MeetingHistory from './components/MeetingHistory';
 import FollowUpEmailModal from './components/FollowUpEmailModal';
 import AnalyticsDashboard from './components/AnalyticsDashboard';
@@ -26,10 +27,17 @@ import {
   Archive,
   ArchiveRestore,
   Pencil,
-  Check
+  Check,
+  Lightbulb
 } from 'lucide-react';
 import { API_ENDPOINTS } from './config';
 import { apiDownload, apiRequest, LONG_REQUEST_TIMEOUT_MS, triggerBlobDownload } from './utils/api';
+import {
+  buildMeetingAskUrl,
+  buildMeetingIntelligenceUrl,
+  isCurrentMeetingResponse,
+  trimQaHistoryForApi,
+} from './utils/meetingIntelligence';
 import {
   DEFAULT_HISTORY_FILTERS,
   MAX_MEETING_TITLE_LENGTH,
@@ -145,21 +153,38 @@ export default function App() {
   const [themeMode, setThemeMode] = useState(() => getStoredThemePreference());
   const [systemPrefersDark, setSystemPrefersDark] = useState(() => getSystemPrefersDark());
   const [recentlyOpenedIds, setRecentlyOpenedIds] = useState(() => loadStoredRecentIds());
+  const [qaSessionsByMeeting, setQaSessionsByMeeting] = useState({});
+  const [isAsking, setIsAsking] = useState(false);
+  const [askError, setAskError] = useState(null);
+  const [lastFailedQuestion, setLastFailedQuestion] = useState('');
+  const [intelligenceCachedByMeeting, setIntelligenceCachedByMeeting] = useState({});
+  const [isIntelligenceLoading, setIsIntelligenceLoading] = useState(false);
+  const [isIntelligenceRefreshing, setIsIntelligenceRefreshing] = useState(false);
+  const [intelligenceError, setIntelligenceError] = useState(null);
+  const [transcriptSeekRequest, setTranscriptSeekRequest] = useState(null);
 
   const effectiveTheme = resolveEffectiveTheme(themeMode, systemPrefersDark);
 
   const isMountedRef = useRef(true);
+  const activeMeetingIdRef = useRef(null);
   const historySearchInputRef = useRef(null);
   const historyRequestIdRef = useRef(0);
   const detailRequestIdRef = useRef(0);
   const globalItemsRequestIdRef = useRef(0);
+  const askRequestIdRef = useRef(0);
+  const intelligenceRequestIdRef = useRef(0);
   const orgMutationInFlightRef = useRef(false);
   const historyAbortRef = useRef(null);
   const detailAbortRef = useRef(null);
   const analyticsAbortRef = useRef(null);
   const globalItemsAbortRef = useRef(null);
+  const askAbortRef = useRef(null);
+  const intelligenceAbortRef = useRef(null);
+  const autoIntelAttemptedRef = useRef({});
   const transcribeInFlightRef = useRef(false);
   const summarizeInFlightRef = useRef(false);
+
+  activeMeetingIdRef.current = activeMeeting?.id ?? null;
 
   useEffect(() => {
     applyThemeToDocument(effectiveTheme);
@@ -184,6 +209,8 @@ export default function App() {
       detailAbortRef.current?.abort();
       analyticsAbortRef.current?.abort();
       globalItemsAbortRef.current?.abort();
+      askAbortRef.current?.abort();
+      intelligenceAbortRef.current?.abort();
     };
   }, []);
 
@@ -403,7 +430,9 @@ export default function App() {
         language: data.language,
         duration: data.duration,
         status: serverMeeting.status || 'transcribed',
+        intelligence: null,
       };
+      delete autoIntelAttemptedRef.current[updatedMeeting.id];
 
       setActiveMeeting((prev) => {
         if (!prev || prev.id === updatedMeeting.id) {
@@ -500,7 +529,9 @@ export default function App() {
         summary_type: data.summary_type || chosenType,
         action_items: data.action_items ?? serverMeeting.action_items,
         status: serverMeeting.status || 'completed',
+        intelligence: null,
       };
+      delete autoIntelAttemptedRef.current[targetId];
 
       setActiveMeeting((prev) =>
         prev && prev.id === targetId
@@ -556,6 +587,17 @@ export default function App() {
       return next;
     });
     if (activeMeeting?.id === id) {
+      askAbortRef.current?.abort();
+      intelligenceAbortRef.current?.abort();
+      askRequestIdRef.current += 1;
+      intelligenceRequestIdRef.current += 1;
+      setIsAsking(false);
+      setAskError(null);
+      setLastFailedQuestion('');
+      setIsIntelligenceLoading(false);
+      setIsIntelligenceRefreshing(false);
+      setIntelligenceError(null);
+      setTranscriptSeekRequest(null);
       setActiveMeeting(null);
       setStep(1);
       setShowSummarySuccess(false);
@@ -616,6 +658,9 @@ export default function App() {
         if (!created.is_completed) {
           setTotalPendingActionItems((prev) => prev + 1);
         }
+        setIntelligenceCachedByMeeting((prev) =>
+          prev[meetingId] === 'stale' ? prev : { ...prev, [meetingId]: 'stale' }
+        );
       }
       if (activeView === 'analytics') fetchAnalytics();
       if (activeView === 'action_items') fetchGlobalActionItems(globalFilters, globalPage);
@@ -857,10 +902,14 @@ export default function App() {
 
   const handleSelectHistoryMeeting = async (meeting, targetTab = null) => {
     detailAbortRef.current?.abort();
+    askAbortRef.current?.abort();
+    intelligenceAbortRef.current?.abort();
     const controller = new AbortController();
     detailAbortRef.current = controller;
 
     const reqId = ++detailRequestIdRef.current;
+    askRequestIdRef.current += 1;
+    intelligenceRequestIdRef.current += 1;
     const hasSummary = meeting.has_summary ?? Boolean(meeting.summary);
     setRecentlyOpenedIds((prev) => {
       const next = [meeting.id, ...prev.filter((id) => id !== meeting.id)].slice(0, 5);
@@ -878,6 +927,13 @@ export default function App() {
     setShowSummarySuccess(false);
     setIsWorkspaceRenaming(false);
     setWorkspaceRenameError(null);
+    setIsAsking(false);
+    setAskError(null);
+    setLastFailedQuestion('');
+    setIsIntelligenceLoading(false);
+    setIsIntelligenceRefreshing(false);
+    setIntelligenceError(null);
+    setTranscriptSeekRequest(null);
     if (targetTab) {
       setStep(hasSummary ? 3 : 2);
       setActiveTab(targetTab);
@@ -929,7 +985,11 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     detailAbortRef.current?.abort();
+    askAbortRef.current?.abort();
+    intelligenceAbortRef.current?.abort();
     detailRequestIdRef.current += 1;
+    askRequestIdRef.current += 1;
+    intelligenceRequestIdRef.current += 1;
     setIsMeetingLoading(false);
     setActiveView('workspace');
     setIsMobileNavOpen(false);
@@ -939,11 +999,234 @@ export default function App() {
     setExportError(null);
     setEmailError(null);
     setIsEmailModalOpen(false);
+    setIsAsking(false);
+    setAskError(null);
+    setLastFailedQuestion('');
+    setIsIntelligenceLoading(false);
+    setIsIntelligenceRefreshing(false);
+    setIntelligenceError(null);
+    setTranscriptSeekRequest(null);
     setStep(1);
     setActiveTab('summary');
     setShowSummarySuccess(false);
     setIsWorkspaceRenaming(false);
     setWorkspaceRenameError(null);
+  }, []);
+
+  const handleLoadIntelligence = useCallback(async (targetMeetingId, { refresh = false } = {}) => {
+    if (!targetMeetingId) return;
+    intelligenceAbortRef.current?.abort();
+    const controller = new AbortController();
+    intelligenceAbortRef.current = controller;
+    const reqId = ++intelligenceRequestIdRef.current;
+
+    if (refresh) {
+      setIsIntelligenceRefreshing(true);
+    } else {
+      setIsIntelligenceLoading(true);
+    }
+    setIntelligenceError(null);
+
+    try {
+      const data = await apiRequest(buildMeetingIntelligenceUrl(API_ENDPOINTS.meetings, targetMeetingId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh: Boolean(refresh) }),
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+
+      if (
+        !isCurrentMeetingResponse({
+          isMounted: isMountedRef.current,
+          aborted: controller.signal.aborted,
+          requestId: reqId,
+          latestRequestId: intelligenceRequestIdRef.current,
+          targetMeetingId,
+          activeMeetingId: activeMeetingIdRef.current,
+        })
+      ) {
+        return;
+      }
+
+      if (data?.intelligence) {
+        setActiveMeeting((prev) =>
+          prev && prev.id === targetMeetingId
+            ? { ...prev, intelligence: data.intelligence }
+            : prev
+        );
+        setIntelligenceCachedByMeeting((prev) => ({
+          ...prev,
+          [targetMeetingId]: Boolean(data.cached),
+        }));
+      }
+    } catch (err) {
+      if (
+        !isCurrentMeetingResponse({
+          isMounted: isMountedRef.current,
+          aborted: Boolean(err?.isAborted || controller.signal.aborted),
+          requestId: reqId,
+          latestRequestId: intelligenceRequestIdRef.current,
+          targetMeetingId,
+          activeMeetingId: activeMeetingIdRef.current,
+        })
+      ) {
+        return;
+      }
+      setIntelligenceError(err.message || 'Failed to generate meeting intelligence.');
+    } finally {
+      if (isMountedRef.current && reqId === intelligenceRequestIdRef.current) {
+        setIsIntelligenceLoading(false);
+        setIsIntelligenceRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      activeView !== 'workspace' ||
+      activeTab !== 'insights' ||
+      !activeMeeting?.id ||
+      !activeMeeting?.transcript ||
+      isMeetingLoading ||
+      isTranscribing
+    ) {
+      return;
+    }
+
+    if (activeMeeting.intelligence) {
+      setIntelligenceCachedByMeeting((prev) =>
+        prev[activeMeeting.id] !== undefined ? prev : { ...prev, [activeMeeting.id]: true }
+      );
+      return;
+    }
+
+    if (!autoIntelAttemptedRef.current[activeMeeting.id]) {
+      autoIntelAttemptedRef.current[activeMeeting.id] = true;
+      handleLoadIntelligence(activeMeeting.id, { refresh: false });
+    }
+  }, [
+    activeView,
+    activeTab,
+    activeMeeting?.id,
+    activeMeeting?.transcript,
+    activeMeeting?.intelligence,
+    isMeetingLoading,
+    isTranscribing,
+    handleLoadIntelligence,
+  ]);
+
+  const handleAskQuestion = useCallback(async (rawQuestion) => {
+    const targetMeetingId = activeMeeting?.id;
+    const trimmed = typeof rawQuestion === 'string' ? rawQuestion.trim() : '';
+    if (!targetMeetingId || !activeMeeting?.transcript || !trimmed) {
+      return false;
+    }
+
+    askAbortRef.current?.abort();
+    const controller = new AbortController();
+    askAbortRef.current = controller;
+    const reqId = ++askRequestIdRef.current;
+
+    setIsAsking(true);
+    setAskError(null);
+    setLastFailedQuestion('');
+
+    const existingTurns = qaSessionsByMeeting[targetMeetingId] || [];
+    const historyPayload = trimQaHistoryForApi(existingTurns);
+
+    try {
+      const data = await apiRequest(buildMeetingAskUrl(API_ENDPOINTS.meetings, targetMeetingId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: trimmed,
+          history: historyPayload,
+        }),
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+
+      if (
+        !isCurrentMeetingResponse({
+          isMounted: isMountedRef.current,
+          aborted: controller.signal.aborted,
+          requestId: reqId,
+          latestRequestId: askRequestIdRef.current,
+          targetMeetingId,
+          activeMeetingId: activeMeetingIdRef.current,
+        })
+      ) {
+        return false;
+      }
+
+      const newTurn = {
+        id: `${targetMeetingId}-${Date.now()}-${reqId}`,
+        question: data?.question || trimmed,
+        answer: data?.answer || '',
+        found_in_meeting: data?.found_in_meeting !== false,
+        confidence: data?.confidence || 'medium',
+        citations: Array.isArray(data?.citations) ? data.citations : [],
+        follow_up_suggestions: Array.isArray(data?.follow_up_suggestions)
+          ? data.follow_up_suggestions
+          : [],
+        context_truncated: Boolean(data?.context_truncated),
+      };
+
+      setQaSessionsByMeeting((prev) => ({
+        ...prev,
+        [targetMeetingId]: [...(prev[targetMeetingId] || []), newTurn],
+      }));
+      return true;
+    } catch (err) {
+      if (
+        !isCurrentMeetingResponse({
+          isMounted: isMountedRef.current,
+          aborted: Boolean(err?.isAborted || controller.signal.aborted),
+          requestId: reqId,
+          latestRequestId: askRequestIdRef.current,
+          targetMeetingId,
+          activeMeetingId: activeMeetingIdRef.current,
+        })
+      ) {
+        return false;
+      }
+      setAskError(err.message || 'Failed to get an answer for your question.');
+      setLastFailedQuestion(trimmed);
+      return false;
+    } finally {
+      if (isMountedRef.current && reqId === askRequestIdRef.current) {
+        setIsAsking(false);
+      }
+    }
+  }, [activeMeeting?.id, activeMeeting?.transcript, qaSessionsByMeeting]);
+
+  const handleClearQaHistory = useCallback(() => {
+    const targetId = activeMeeting?.id;
+    if (!targetId) return;
+    setQaSessionsByMeeting((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setAskError(null);
+    setLastFailedQuestion('');
+  }, [activeMeeting?.id]);
+
+  const handleSelectCitation = useCallback((citation) => {
+    if (!citation) return;
+    setTranscriptSeekRequest({
+      seconds:
+        citation.seconds !== null &&
+        citation.seconds !== undefined &&
+        Number.isFinite(Number(citation.seconds))
+          ? Number(citation.seconds)
+          : null,
+      timestamp: citation.timestamp || null,
+      quote: citation.quote || null,
+      nonce: Date.now() + Math.random(),
+    });
+    setActiveTab('transcript');
   }, []);
 
   useEffect(() => {
@@ -1627,14 +1910,14 @@ export default function App() {
                   <div
                     role="tablist"
                     aria-label="Meeting analysis views"
-                    className="inline-flex items-center space-x-1 p-1 rounded-xl bg-surface border border-line w-full sm:w-auto"
+                    className="grid grid-cols-2 sm:inline-flex sm:items-center gap-1 p-1 rounded-xl bg-surface border border-line w-full sm:w-auto"
                   >
                     <button
                       type="button"
                       role="tab"
                       aria-selected={activeTab === 'summary'}
                       onClick={() => setActiveTab('summary')}
-                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                      className={`inline-flex items-center justify-center space-x-1.5 py-1.5 px-3 sm:px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                         activeTab === 'summary'
                           ? 'bg-elevated text-ink border border-line'
                           : 'text-secondary hover:text-ink border border-transparent'
@@ -1649,7 +1932,7 @@ export default function App() {
                       role="tab"
                       aria-selected={activeTab === 'action_items'}
                       onClick={() => setActiveTab('action_items')}
-                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                      className={`inline-flex items-center justify-center space-x-1.5 py-1.5 px-3 sm:px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                         activeTab === 'action_items'
                           ? 'bg-elevated text-ink border border-line'
                           : 'text-secondary hover:text-ink border border-transparent'
@@ -1664,7 +1947,7 @@ export default function App() {
                       role="tab"
                       aria-selected={activeTab === 'transcript'}
                       onClick={() => setActiveTab('transcript')}
-                      className={`flex-1 sm:flex-initial inline-flex items-center justify-center space-x-1.5 py-1.5 px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                      className={`inline-flex items-center justify-center space-x-1.5 py-1.5 px-3 sm:px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
                         activeTab === 'transcript'
                           ? 'bg-elevated text-ink border border-line'
                           : 'text-secondary hover:text-ink border border-transparent'
@@ -1672,6 +1955,21 @@ export default function App() {
                     >
                       <FileText className={`w-3.5 h-3.5 flex-shrink-0 ${activeTab === 'transcript' ? 'text-accent' : ''}`} />
                       <span className="truncate">Transcript</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'insights'}
+                      onClick={() => setActiveTab('insights')}
+                      className={`inline-flex items-center justify-center space-x-1.5 py-1.5 px-3 sm:px-3.5 rounded-lg text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${
+                        activeTab === 'insights'
+                          ? 'bg-elevated text-ink border border-line'
+                          : 'text-secondary hover:text-ink border border-transparent'
+                      }`}
+                    >
+                      <Lightbulb className={`w-3.5 h-3.5 flex-shrink-0 ${activeTab === 'insights' ? 'text-accent' : ''}`} />
+                      <span className="truncate">Insights</span>
                     </button>
                   </div>
 
@@ -1779,8 +2077,38 @@ export default function App() {
                       isLoading={isMeetingLoading}
                       filename={activeMeeting.filename}
                       displayTitle={activeDisplayTitle}
+                      seekRequest={transcriptSeekRequest}
                       onSummarize={() => handleSummarize(selectedSummaryType)}
                       isSummarizing={isSummarizing}
+                    />
+                  )}
+
+                  {/* Tab 4: Insights */}
+                  {activeTab === 'insights' && activeMeeting?.transcript && (
+                    <MeetingIntelligencePanel
+                      key={activeMeeting.id}
+                      meetingId={activeMeeting.id}
+                      qaTurns={qaSessionsByMeeting[activeMeeting.id] || []}
+                      isAsking={isAsking}
+                      askError={askError}
+                      lastFailedQuestion={lastFailedQuestion}
+                      onAskQuestion={handleAskQuestion}
+                      onClearQaHistory={handleClearQaHistory}
+                      onDismissAskError={() => {
+                        setAskError(null);
+                        setLastFailedQuestion('');
+                      }}
+                      intelligence={activeMeeting.intelligence || null}
+                      intelligenceCached={intelligenceCachedByMeeting[activeMeeting.id] ?? false}
+                      isIntelligenceLoading={isIntelligenceLoading}
+                      isIntelligenceRefreshing={isIntelligenceRefreshing}
+                      intelligenceError={intelligenceError}
+                      onRefreshIntelligence={() =>
+                        handleLoadIntelligence(activeMeeting.id, { refresh: true })
+                      }
+                      onSelectCitation={handleSelectCitation}
+                      actionItems={activeMeeting.action_items || []}
+                      onAddActionItem={handleCreateActionItem}
                     />
                   )}
                 </div>

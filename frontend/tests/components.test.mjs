@@ -1251,3 +1251,347 @@ test('MeetingHistory excludes pinned meetings from Recently Opened while preserv
   assert.match(onlyPinnedRecentHtml, /aria-label="Pinned meetings"/);
   assert.doesNotMatch(onlyPinnedRecentHtml, /aria-label="Recently opened meetings"/);
 });
+
+test('meetingIntelligence helpers handle URLs, history trimming, segment lookup, duplicate detection, and stale response guards', async () => {
+  const {
+    buildMeetingAskUrl,
+    buildMeetingIntelligenceUrl,
+    trimQaHistoryForApi,
+    findTargetSegmentIndex,
+    formatVerifiedTimestamp,
+    buildActionItemFromInsight,
+    isInsightAlreadyAdded,
+    isCurrentMeetingResponse,
+  } = await loadModule('src/utils/meetingIntelligence.js');
+
+  assert.equal(buildMeetingAskUrl('http://localhost:5000/api/meetings', 7), 'http://localhost:5000/api/meetings/7/ask');
+  assert.equal(
+    buildMeetingIntelligenceUrl('http://localhost:5000/api/meetings', 7),
+    'http://localhost:5000/api/meetings/7/intelligence'
+  );
+
+  // History trimming keeps latest <= 4 valid turns and enforces 4000-char total cap
+  const trimmed = trimQaHistoryForApi([
+    { question: '   ', answer: 'ignored blank' },
+    { question: 'q1', answer: 'a'.repeat(1200) },
+    { question: 'q2', answer: 'b'.repeat(1200) },
+    { question: 'q3', answer: 'c'.repeat(1200) },
+    { question: 'q4', answer: 'd'.repeat(1200) },
+    { question: 'q5', answer: 'e'.repeat(1200) },
+  ]);
+  assert.equal(trimmed.length, 3);
+  assert.deepEqual(
+    trimmed.map((t) => t.question),
+    ['q3', 'q4', 'q5']
+  );
+
+  // Segment navigation works by seconds or quote without inventing missing timestamps
+  const segments = [
+    { id: 1, start: 0, end: 8, text: 'Welcome everyone to sprint planning.' },
+    { id: 2, start: 10, end: 18, text: 'We decided to freeze Q3 pricing on Friday.' },
+    { id: 3, start: 20, end: 30, text: 'SOC2 legal review is currently blocked.' },
+  ];
+  assert.equal(findTargetSegmentIndex(segments, 12.5, null), 1);
+  assert.equal(findTargetSegmentIndex(segments, null, 'SOC2 legal review'), 2);
+  assert.equal(findTargetSegmentIndex([], 10, 'anything'), -1);
+  assert.equal(formatVerifiedTimestamp(null, 65), '01:05');
+  assert.equal(formatVerifiedTimestamp(null, null), null);
+
+  // Actionable insight formatting & duplicate detection
+  const insight = {
+    title: 'Schedule Legal Sync',
+    recommendation: 'Book a 15-minute legal review once SOC2 report arrives.',
+  };
+  assert.equal(
+    buildActionItemFromInsight(insight),
+    'Schedule Legal Sync: Book a 15-minute legal review once SOC2 report arrives.'
+  );
+  assert.equal(
+    isInsightAlreadyAdded(insight, [{ description: 'Book a 15-minute legal review once SOC2 report arrives.' }]),
+    true
+  );
+  assert.equal(
+    isInsightAlreadyAdded(insight, [{ description: 'Prepare Q4 hiring plan' }]),
+    false
+  );
+
+  // Meeting-switch / abort / stale-request guards
+  assert.equal(
+    isCurrentMeetingResponse({
+      isMounted: true,
+      aborted: false,
+      requestId: 3,
+      latestRequestId: 3,
+      targetMeetingId: 10,
+      activeMeetingId: 10,
+    }),
+    true
+  );
+  assert.equal(
+    isCurrentMeetingResponse({
+      isMounted: true,
+      aborted: true,
+      requestId: 3,
+      latestRequestId: 3,
+      targetMeetingId: 10,
+      activeMeetingId: 10,
+    }),
+    false
+  );
+  assert.equal(
+    isCurrentMeetingResponse({
+      isMounted: true,
+      aborted: false,
+      requestId: 3,
+      latestRequestId: 4,
+      targetMeetingId: 10,
+      activeMeetingId: 10,
+    }),
+    false
+  );
+  assert.equal(
+    isCurrentMeetingResponse({
+      isMounted: true,
+      aborted: false,
+      requestId: 3,
+      latestRequestId: 3,
+      targetMeetingId: 10,
+      activeMeetingId: 11,
+    }),
+    false
+  );
+});
+
+test('MeetingIntelligencePanel renders Q&A grounding, unsupported state, citations, error retry, and empty/loading/cached intelligence', async () => {
+  const MeetingIntelligencePanel = await loadComponent('src/components/MeetingIntelligencePanel.jsx');
+
+  // 1. Populated Q&A + cached intelligence + one added insight & one available insight
+  const populatedHtml = renderToStaticMarkup(
+    React.createElement(MeetingIntelligencePanel, {
+      meetingId: 42,
+      qaTurns: [
+        {
+          id: 't1',
+          question: 'When is pricing frozen?',
+          answer: 'Q3 pricing is frozen on Friday.',
+          found_in_meeting: true,
+          confidence: 'high',
+          citations: [{ timestamp: '00:12', seconds: 12, quote: 'freeze Q3 pricing on Friday' }],
+          follow_up_suggestions: ['Who owns vendor RFP?'],
+        },
+        {
+          id: 't2',
+          question: 'What is the office Wi-Fi password?',
+          answer: 'That was not discussed in this meeting.',
+          found_in_meeting: false,
+          confidence: 'none',
+          citations: [],
+        },
+      ],
+      askError: 'Rate limit reached. Retry shortly.',
+      lastFailedQuestion: 'Who approves budget?',
+      intelligenceCached: true,
+      intelligence: {
+        updated_at: '2026-12-22T12:00:00Z',
+        decisions: [
+          {
+            decision: 'Freeze Q3 pricing tiers on Friday',
+            owner: 'Finance',
+            context: 'Ahead of enterprise renewals',
+            timestamp: '00:12',
+            seconds: 12,
+            source_type: 'transcript',
+          },
+        ],
+        blockers: [
+          {
+            blocker: 'Legal sign-off blocked on SOC2 report',
+            severity: 'high',
+            owner: 'Legal',
+            impact: 'Delays vendor onboarding',
+            timestamp: '00:25',
+            seconds: 25,
+            source_type: 'transcript',
+          },
+        ],
+        unresolved_questions: [
+          {
+            question: 'Does SOC2 cover EU sub-processors?',
+            raised_by: 'Priya',
+            context: 'Awaiting compliance check',
+            timestamp: null,
+            seconds: null,
+            source_type: 'transcript',
+          },
+        ],
+        actionable_insights: [
+          {
+            title: 'Pre-brief Legal',
+            recommendation: 'Share SOC2 summary ahead of Friday review.',
+            category: 'risk_mitigation',
+            rationale: 'Shortens turnaround.',
+            source_type: 'ai_recommendation',
+          },
+          {
+            title: 'Send Recap',
+            recommendation: 'Email pricing freeze update to sales team.',
+            category: 'communication',
+            rationale: 'Keeps quotes accurate.',
+            source_type: 'ai_recommendation',
+          },
+        ],
+      },
+      actionItems: [
+        { id: 1, description: 'Pre-brief Legal: Share SOC2 summary ahead of Friday review.' },
+      ],
+      onAskQuestion: () => {},
+      onRefreshIntelligence: () => {},
+      onSelectCitation: () => {},
+      onAddActionItem: () => {},
+    })
+  );
+
+  assert.match(populatedHtml, /Ask Your Meeting/);
+  assert.match(populatedHtml, /Found in meeting/);
+  assert.match(populatedHtml, /Confidence: high/);
+  assert.match(populatedHtml, /Jump to transcript at 00:12/);
+  assert.match(populatedHtml, /freeze Q3 pricing on Friday/);
+  assert.match(populatedHtml, /Not covered in this meeting/);
+  assert.match(populatedHtml, /Confidence: none/);
+  assert.match(populatedHtml, /Rate limit reached\. Retry shortly\./);
+  assert.match(populatedHtml, />Retry</);
+
+  assert.match(populatedHtml, /Meeting Intelligence/);
+  assert.match(populatedHtml, />Cached</);
+  assert.match(populatedHtml, /Key Decisions \(1\)/);
+  assert.match(populatedHtml, /Blockers &amp; Risks \(1\)/);
+  assert.match(populatedHtml, /high severity/);
+  assert.match(populatedHtml, /Unresolved Questions \(1\)/);
+  assert.match(populatedHtml, /Actionable Insights \(2\)/);
+  assert.match(populatedHtml, /AI Recommendation/);
+  assert.match(populatedHtml, /Transcript-grounded/);
+  assert.match(populatedHtml, /aria-label="Pre-brief Legal already added as action item"/);
+  assert.match(populatedHtml, /aria-label="Add Send Recap as Action Item"/);
+
+  // 2. Refresh failure preserves existing intelligence and offers Retry Refresh
+  const refreshFailHtml = renderToStaticMarkup(
+    React.createElement(MeetingIntelligencePanel, {
+      meetingId: 42,
+      intelligence: {
+        decisions: [{ decision: 'Keep existing decision preserved', owner: 'Team' }],
+        blockers: [],
+        unresolved_questions: [],
+        actionable_insights: [],
+      },
+      intelligenceError: 'Upstream service temporarily unavailable.',
+      onRefreshIntelligence: () => {},
+    })
+  );
+  assert.match(refreshFailHtml, /Refresh failed \(Upstream service temporarily unavailable\.\)\. Showing previously saved intelligence\./);
+  assert.match(refreshFailHtml, /Keep existing decision preserved/);
+  assert.match(refreshFailHtml, /Retry Refresh/);
+
+  // 3. Initial loading & empty states
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(MeetingIntelligencePanel, {
+      meetingId: 42,
+      isIntelligenceLoading: true,
+      intelligence: null,
+    })
+  );
+  assert.match(loadingHtml, /Analyzing meeting intelligence\.\.\./);
+
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(MeetingIntelligencePanel, {
+      meetingId: 42,
+      intelligence: {
+        decisions: [],
+        blockers: [],
+        unresolved_questions: [],
+        actionable_insights: [],
+      },
+    })
+  );
+  assert.match(emptyHtml, /No questions asked yet in this session/);
+  assert.match(emptyHtml, /No net-new decisions beyond your existing summaries were found/);
+  assert.match(emptyHtml, /No explicit blockers or risks were identified/);
+  assert.match(emptyHtml, /No unanswered open questions were detected/);
+  assert.match(emptyHtml, /No additional recommendations beyond your existing action items/);
+});
+
+test('TranscriptViewer opens Timestamps tab and highlights cited segment with or without audio', async () => {
+  const TranscriptViewer = await loadComponent('src/components/TranscriptViewer.jsx');
+
+  const segments = [
+    { id: 1, start: 0, end: 8, text: 'Opening agenda.' },
+    { id: 2, start: 65, end: 74, text: 'Approved Q3 pricing freeze.' },
+  ];
+
+  // With audio available
+  const withAudioHtml = renderToStaticMarkup(
+    React.createElement(TranscriptViewer, {
+      transcript: 'Opening agenda. Approved Q3 pricing freeze.',
+      segments,
+      audioUrl: 'http://localhost:5000/api/meetings/1/audio',
+      seekRequest: { seconds: 66, timestamp: '01:06', quote: 'Approved Q3 pricing freeze', nonce: 1 },
+      filename: 'sync.wav',
+    })
+  );
+  assert.match(withAudioHtml, /aria-selected="true"[^>]*>Timestamps</);
+  assert.match(withAudioHtml, /data-highlighted-segment="true"/);
+
+  // Without audio (missing audio still navigates to highlighted segment cleanly)
+  const noAudioHtml = renderToStaticMarkup(
+    React.createElement(TranscriptViewer, {
+      transcript: 'Opening agenda. Approved Q3 pricing freeze.',
+      segments,
+      audioUrl: null,
+      audioMissing: true,
+      seekRequest: { seconds: 65, timestamp: '01:05', quote: 'Approved Q3 pricing freeze', nonce: 2 },
+      filename: 'sync.wav',
+    })
+  );
+  assert.match(noAudioHtml, /aria-selected="true"[^>]*>Timestamps</);
+  assert.match(noAudioHtml, /data-highlighted-segment="true"/);
+  assert.match(noAudioHtml, /Audio recording is missing or unavailable/);
+});
+
+test('MeetingIntelligencePanel renders stale cache indicator after invalidation while preserving displayed intelligence', async () => {
+  const MeetingIntelligencePanel = await loadComponent('src/components/MeetingIntelligencePanel.jsx');
+  const staleHtml = renderToStaticMarkup(
+    React.createElement(MeetingIntelligencePanel, {
+      meetingId: 42,
+      intelligenceCached: 'stale',
+      intelligence: {
+        decisions: [{ decision: 'Preserved decision after task creation', owner: 'Team' }],
+        blockers: [],
+        unresolved_questions: [],
+        actionable_insights: [],
+      },
+    })
+  );
+  assert.match(staleHtml, /Refresh recommended/);
+  assert.doesNotMatch(staleHtml, />Cached</);
+  assert.doesNotMatch(staleHtml, />Fresh</);
+  assert.match(staleHtml, /Preserved decision after task creation/);
+});
+
+test('Phase 8B fixes avoid stale questionInput closure restoration and mark intelligence cache stale cleanly', async () => {
+  const fs = nodeRequire('node:fs');
+  const panelSource = fs.readFileSync(
+    path.join(frontendRoot, 'src/components/MeetingIntelligencePanel.jsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(
+    path.join(frontendRoot, 'src/App.jsx'),
+    'utf8'
+  );
+
+  // Fix 1: functional state updater prevents stale questionInput closure and avoids overwriting newer input
+  assert.match(panelSource, /setQuestionInput\(\(currentValue\) => \(currentValue\.trim\(\) \? currentValue : q\)\)/);
+  assert.match(panelSource, /activeMeetingIdRef\.current === submittedMeetingId/);
+
+  // Fix 2: handleCreateActionItem marks meeting cache 'stale' after created check without coercing Boolean(...)
+  assert.match(appSource, /\[meetingId\]: 'stale'/);
+  assert.match(appSource, /intelligenceCached=\{intelligenceCachedByMeeting\[activeMeeting\.id\] \?\? false\}/);
+});
