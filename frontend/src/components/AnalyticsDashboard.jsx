@@ -301,7 +301,7 @@ export default function AnalyticsDashboard({
               <Calendar className="w-4 h-4 text-accent" />
               <span>Meeting Activity Over Time</span>
             </h2>
-            <p className="text-xs text-secondary">Daily recorded meetings grouped by UTC upload date</p>
+            <p className="text-xs text-secondary">Daily recorded meetings grouped by upload date (Asia/Kolkata)</p>
           </div>
           <span className="text-xs text-secondary tabular-nums">{activity.length} active day(s)</span>
         </div>

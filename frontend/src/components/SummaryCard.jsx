@@ -45,6 +45,7 @@ const markdownComponents = {
 
 export default function SummaryCard({
   summary,
+  persistedSummaryType = null,
   summaryType = 'executive',
   summaries = {},
   onSelectSummaryType,
@@ -87,8 +88,11 @@ export default function SummaryCard({
 
   const activeStyleMeta = SUMMARY_STYLES.find((s) => s.id === summaryType) || SUMMARY_STYLES[0];
   const savedForSelectedType = summaries?.[summaryType]?.content_markdown;
+  const hasSummariesMap = Boolean(summaries && Object.keys(summaries).length > 0);
+  const legacySummaryType = persistedSummaryType || 'executive';
   const activeSummaryText =
-    savedForSelectedType || (summary && (!summaries || Object.keys(summaries).length === 0 || summaryType === 'executive') ? summary : null);
+    savedForSelectedType ||
+    (summary && !hasSummariesMap && summaryType === legacySummaryType ? summary : null);
 
   if (!summary && !Object.keys(summaries || {}).length) return null;
 

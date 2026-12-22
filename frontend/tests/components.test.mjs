@@ -904,3 +904,83 @@ test('ThemeSelector renders accessible Light, Dark, and System radio buttons', a
   assert.match(html, /aria-label="System theme"/);
   assert.match(html, /aria-checked="true"/);
 });
+
+test('SummaryCard isolates perspectives when Technical is generated before Executive and preserves legacy fallback', async () => {
+  const SummaryCard = await loadComponent('src/components/SummaryCard.jsx');
+  const techMarkdown = '## Technical Summary\n- Adopted HTTPX storage client.\n\n## Technical Architecture & Engineering Notes\n- Verified pooler latency.';
+  const execMarkdown = '## Executive Summary\n- Approved Q4 launch timeline.\n\n## Key Decisions\n- Go live Friday.';
+
+  // 1. Technical generated first; user switches to ungenerated Executive tab
+  const execEmptyHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary: techMarkdown,
+      persistedSummaryType: 'technical',
+      summaryType: 'executive',
+      summaries: { technical: { content_markdown: techMarkdown } },
+      onSelectSummaryType: () => {},
+      onGenerateSummary: () => {},
+      filename: 'arch_review.m4a',
+    })
+  );
+  assert.doesNotMatch(execEmptyHtml, /Adopted HTTPX storage client/);
+  assert.match(execEmptyHtml, /No Executive summary generated for this meeting yet/);
+  assert.match(execEmptyHtml, /Generate Executive Summary/);
+
+  // 2. Technical tab shows Technical content
+  const techHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary: techMarkdown,
+      persistedSummaryType: 'technical',
+      summaryType: 'technical',
+      summaries: { technical: { content_markdown: techMarkdown } },
+      onSelectSummaryType: () => {},
+      onGenerateSummary: () => {},
+      filename: 'arch_review.m4a',
+    })
+  );
+  assert.match(techHtml, /Adopted HTTPX storage client/);
+
+  // 3. Executive generated alongside Technical; Business still ungenerated
+  const bothSummaries = {
+    technical: { content_markdown: techMarkdown },
+    executive: { content_markdown: execMarkdown },
+  };
+  const execPopulatedHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary: execMarkdown,
+      persistedSummaryType: 'executive',
+      summaryType: 'executive',
+      summaries: bothSummaries,
+      onSelectSummaryType: () => {},
+      onGenerateSummary: () => {},
+      filename: 'arch_review.m4a',
+    })
+  );
+  assert.match(execPopulatedHtml, /Approved Q4 launch timeline/);
+  assert.doesNotMatch(execPopulatedHtml, /Adopted HTTPX storage client/);
+
+  const businessEmptyHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary: execMarkdown,
+      persistedSummaryType: 'executive',
+      summaryType: 'business',
+      summaries: bothSummaries,
+      onSelectSummaryType: () => {},
+      onGenerateSummary: () => {},
+      filename: 'arch_review.m4a',
+    })
+  );
+  assert.match(businessEmptyHtml, /Generate Business Summary/);
+
+  // 4. Legacy pre-1B meeting compatibility (empty summaries map + executive fallback)
+  const legacyHtml = renderToStaticMarkup(
+    React.createElement(SummaryCard, {
+      summary: '## Executive Summary\n- Legacy executive note.',
+      summaryType: 'executive',
+      summaries: {},
+      onSelectSummaryType: () => {},
+      filename: 'legacy.mp3',
+    })
+  );
+  assert.match(legacyHtml, /Legacy executive note/);
+});

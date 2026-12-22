@@ -454,17 +454,16 @@ def build_analytics_payload(
     total_meetings = len(meeting_rows)
     meeting_created_map = {row.id: row.created_at for row in meeting_rows}
 
-    # Aggregate daily activity
+    # Aggregate daily activity in configured application timezone (Asia/Kolkata by default)
     activity_counts: dict[str, dict] = defaultdict(lambda: {'count': 0, 'completed_meetings': 0})
     for row in meeting_rows:
         if row.created_at:
-            dt = row.created_at
-            if dt.tzinfo is not None:
-                dt = dt.astimezone(timezone.utc)
-            date_key = dt.strftime('%Y-%m-%d')
-            activity_counts[date_key]['count'] += 1
-            if row.status == 'completed':
-                activity_counts[date_key]['completed_meetings'] += 1
+            app_date = _to_app_date(row.created_at, tz_name=tz_name)
+            if app_date is not None:
+                date_key = app_date.isoformat()
+                activity_counts[date_key]['count'] += 1
+                if row.status == 'completed':
+                    activity_counts[date_key]['completed_meetings'] += 1
 
     # SQL aggregation: global and per-meeting task totals & completions
     per_meeting_agg_rows = db.session.execute(

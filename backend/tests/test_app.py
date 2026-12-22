@@ -1865,6 +1865,175 @@ class MeetingSummarizerBackendTests(unittest.TestCase):
             supa.exists('meetings/existing.m4a')
         self.assertEqual(ctx_bad_400.exception.status_code, 502)
 
+    def test_exports_use_meetwise_branding_and_no_stale_branding(self):
+        import re
+        import zlib
+        import ai_service
+
+        upload_res = self._upload_sample('brand_check.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ')
+        meeting_id = upload_res.get_json()['meeting_id']
+
+        mock_client = MagicMock()
+        mock_client.audio.transcriptions.create.return_value = SimpleNamespace(
+            text='Team finalized Meetwise launch plans.',
+            segments=[],
+            language='en',
+            duration=4.0,
+        )
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=_make_summary_json(
+                            overview='Approved Meetwise rebrand rollout.',
+                            decisions=['Ship Meetwise exports'],
+                            action_items=[{
+                                'description': 'Verify exported reports',
+                                'assignee': 'Mira',
+                                'priority': 'high',
+                                'deadline': '2026-12-30',
+                            }],
+                        )
+                    )
+                )
+            ]
+        )
+
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(backend_app, 'Groq', return_value=mock_client), \
+                patch.object(ai_service, 'Groq', return_value=mock_client):
+            self.assertEqual(self.client.post('/api/transcribe', json={'meeting_id': meeting_id}).status_code, 200)
+            self.assertEqual(self.client.post('/api/summarize', json={'meeting_id': meeting_id, 'summary_type': 'executive'}).status_code, 200)
+
+        # Render with Type1 Helvetica so PDF content stream contains plain WinAnsi ASCII text for assertion
+        with patch.object(export_service, '_register_pdf_fonts', return_value=('Helvetica', 'Helvetica-Bold')):
+            pdf_res = self.client.get(f'/api/meetings/{meeting_id}/export/pdf?summary_type=executive')
+        self.assertEqual(pdf_res.status_code, 200)
+        pdf_bytes = pdf_res.data
+        decompressed_streams = []
+        for stream_body in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', pdf_bytes, re.S):
+            try:
+                decompressed_streams.append(zlib.decompress(stream_body).decode('latin-1', errors='ignore'))
+            except Exception:
+                decompressed_streams.append(stream_body.decode('latin-1', errors='ignore'))
+        full_pdf_text = pdf_bytes.decode('latin-1', errors='ignore') + '\n' + '\n'.join(decompressed_streams)
+        self.assertIn('MEETWISE', full_pdf_text)
+        self.assertIn('Meetwise - brand_check.wav', full_pdf_text)
+        self.assertNotIn('MEETING ASSISTANT', full_pdf_text)
+        self.assertNotIn('Meeting Assistant', full_pdf_text)
+
+        # Also verify default TrueType font path renders valid non-empty PDF without errors
+        pdf_ttf_res = self.client.get(f'/api/meetings/{meeting_id}/export/pdf?summary_type=executive')
+        self.assertEqual(pdf_ttf_res.status_code, 200)
+        self.assertTrue(pdf_ttf_res.data.startswith(b'%PDF-'))
+        self.assertIn(b'Meetwise - brand_check.wav', pdf_ttf_res.data)
+
+        docx_res = self.client.get(f'/api/meetings/{meeting_id}/export/docx?summary_type=executive')
+        self.assertEqual(docx_res.status_code, 200)
+        doc = Document(io.BytesIO(docx_res.data))
+        doc_text = '\n'.join(p.text for p in doc.paragraphs)
+        self.assertIn('MEETWISE', doc_text)
+        self.assertNotIn('MEETING ASSISTANT', doc_text)
+        self.assertNotIn('Meeting Assistant', doc_text)
+
+    def test_groq_rate_limit_bounded_backoff_and_exhaustion(self):
+        import ai_service
+
+        upload_res = self._upload_sample('rate_limit_summary.wav', b'RIFF\x00\x00\x00\x00WAVEfmt ')
+        meeting_id = upload_res.get_json()['meeting_id']
+        with self.flask_app.app_context():
+            m = db.session.get(Meeting, meeting_id)
+            m.transcript = 'We discussed scaling workers and retrying Groq 429 cleanly.'
+            m.status = 'transcribed'
+            db.session.commit()
+
+        req = httpx.Request('POST', 'https://api.groq.com/openai/v1/chat/completions')
+        resp_retry_2 = httpx.Response(429, request=req, headers={'Retry-After': '2'})
+        resp_plain = httpx.Response(429, request=req)
+        resp_auth = httpx.Response(401, request=req)
+        success_choice = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=_make_summary_json(overview='Recovered after rate limit.')
+                    )
+                )
+            ]
+        )
+
+        # 1. Transient 429 with Retry-After succeeds cleanly on retry with zero duplicate summaries
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [
+            RateLimitError('Rate limited', response=resp_retry_2, body=None),
+            success_choice,
+        ]
+        sleep_calls = []
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(ai_service, 'Groq', return_value=mock_client), \
+                patch.object(ai_service.time, 'sleep', side_effect=lambda s: sleep_calls.append(s)):
+            res_ok = self.client.post('/api/summarize', json={'meeting_id': meeting_id, 'summary_type': 'executive'})
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(sleep_calls, [2.0])
+        self.assertEqual(mock_client.chat.completions.create.call_count, 2)
+        with self.flask_app.app_context():
+            self.assertEqual(db.session.query(MeetingSummary).filter_by(meeting_id=meeting_id).count(), 1)
+
+        # 2. Retry budget exhausted returns HTTP 429 without infinite retries
+        mock_client.reset_mock()
+        mock_client.chat.completions.create.side_effect = [
+            RateLimitError('429-1', response=resp_plain, body=None),
+            RateLimitError('429-2', response=resp_plain, body=None),
+            RateLimitError('429-3', response=resp_plain, body=None),
+        ]
+        sleep_calls.clear()
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(ai_service, 'Groq', return_value=mock_client), \
+                patch.object(ai_service.time, 'sleep', side_effect=lambda s: sleep_calls.append(s)), \
+                patch.object(ai_service.random, 'uniform', return_value=0.25):
+            res_429 = self.client.post('/api/summarize', json={'meeting_id': meeting_id, 'summary_type': 'technical'})
+        self.assertEqual(res_429.status_code, 429)
+        self.assertIn('rate limit', res_429.get_json()['error'].lower())
+        self.assertEqual(mock_client.chat.completions.create.call_count, 3)
+        self.assertEqual(sleep_calls, [1.75, 3.25])
+
+        # 3. Unrelated errors (AuthenticationError) are NOT retried
+        mock_client.reset_mock()
+        mock_client.chat.completions.create.side_effect = AuthenticationError('Bad key', response=resp_auth, body=None)
+        sleep_calls.clear()
+        with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_test_key_only'}), \
+                patch.object(ai_service, 'Groq', return_value=mock_client), \
+                patch.object(ai_service.time, 'sleep', side_effect=lambda s: sleep_calls.append(s)):
+            res_401 = self.client.post('/api/summarize', json={'meeting_id': meeting_id, 'summary_type': 'business'})
+        self.assertEqual(res_401.status_code, 500)
+        self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+        self.assertEqual(sleep_calls, [])
+
+    def test_analytics_activity_uses_asia_kolkata_timezone_boundaries(self):
+        from datetime import datetime, timezone
+
+        with self.flask_app.app_context():
+            # 2026-12-22 18:25 UTC == 2026-12-22 23:55 IST
+            m1 = Meeting(
+                filename='ist_dec22.wav',
+                file_path=os.path.join(self.upload_dir, 'ist_dec22.wav'),
+                status='completed',
+                created_at=datetime(2026, 12, 22, 18, 25, 0, tzinfo=timezone.utc),
+            )
+            # 2026-12-22 18:35 UTC == 2026-12-23 00:05 IST
+            m2 = Meeting(
+                filename='ist_dec23.wav',
+                file_path=os.path.join(self.upload_dir, 'ist_dec23.wav'),
+                status='completed',
+                created_at=datetime(2026, 12, 22, 18, 35, 0, tzinfo=timezone.utc),
+            )
+            db.session.add_all([m1, m2])
+            db.session.commit()
+
+        analytics = self.client.get('/api/analytics').get_json()
+        activity_by_day = {row['date']: row['count'] for row in analytics['meeting_activity']}
+        self.assertEqual(activity_by_day.get('2026-12-22'), 1)
+        self.assertEqual(activity_by_day.get('2026-12-23'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

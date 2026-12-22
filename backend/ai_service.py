@@ -1,9 +1,11 @@
 import json
 import logging
+import random
 import re
+import time
 from typing import Literal
 
-from groq import Groq, GroqError
+from groq import Groq, GroqError, RateLimitError
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
@@ -11,6 +13,63 @@ logger = logging.getLogger(__name__)
 WHISPER_MODEL = 'whisper-large-v3-turbo'
 SUMMARIZATION_MODEL = 'openai/gpt-oss-120b'
 GROQ_TIMEOUT_SECONDS = 90.0
+MAX_GROQ_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_AFTER_SECONDS = 15.0
+
+
+def _parse_retry_after_seconds(exc: RateLimitError) -> float | None:
+    """Extract a bounded positive Retry-After delay (in seconds) if provided by upstream headers."""
+    response = getattr(exc, 'response', None)
+    headers = getattr(response, 'headers', None) if response is not None else None
+    if not headers:
+        return None
+    raw = headers.get('retry-after') or headers.get('Retry-After')
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+        if seconds > 0:
+            return min(seconds, MAX_RETRY_AFTER_SECONDS)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _execute_with_rate_limit_backoff(
+    operation_fn,
+    *,
+    operation_name: str,
+    max_retries: int = MAX_GROQ_RATE_LIMIT_RETRIES,
+    sleep_fn=None,
+    jitter_fn=random.uniform,
+):
+    """
+    Execute a Groq request with bounded exponential backoff + jitter strictly on RateLimitError.
+    Respects Retry-After headers when present and never retries unrelated errors.
+    """
+    sleep_impl = sleep_fn or time.sleep
+    attempt = 0
+    while True:
+        try:
+            return operation_fn()
+        except RateLimitError as exc:
+            if attempt >= max_retries:
+                raise
+            retry_after = _parse_retry_after_seconds(exc)
+            delay = (
+                retry_after
+                if retry_after is not None
+                else min(8.0, (1.5 * (2 ** attempt)) + float(jitter_fn(0.0, 0.75)))
+            )
+            logger.warning(
+                'Groq rate limit hit during %s (attempt=%s/%s); retrying in %.2fs',
+                operation_name,
+                attempt + 1,
+                max_retries + 1,
+                delay,
+            )
+            sleep_impl(delay)
+            attempt += 1
 
 SUMMARY_TYPE_SPECS = {
     'executive': {
@@ -367,18 +426,21 @@ Transcript:
     client = Groq(
         api_key=api_key,
         timeout=GROQ_TIMEOUT_SECONDS,
-        max_retries=1,
+        max_retries=0,
     )
 
-    completion = client.chat.completions.create(
-        model=SUMMARIZATION_MODEL,
-        messages=[
-            {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': user_prompt},
-        ],
-        temperature=0.2,
-        max_tokens=3072,
-        response_format={'type': 'json_object'},
+    completion = _execute_with_rate_limit_backoff(
+        lambda: client.chat.completions.create(
+            model=SUMMARIZATION_MODEL,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=3072,
+            response_format={'type': 'json_object'},
+        ),
+        operation_name=f'summarization ({normalized_type})',
     )
 
     raw_content = (completion.choices[0].message.content or '').strip()
@@ -556,18 +618,21 @@ Output ONLY valid JSON with all 8 keys present.
     client = Groq(
         api_key=api_key,
         timeout=GROQ_TIMEOUT_SECONDS,
-        max_retries=1,
+        max_retries=0,
     )
 
-    completion = client.chat.completions.create(
-        model=SUMMARIZATION_MODEL,
-        messages=[
-            {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': user_prompt},
-        ],
-        temperature=0.2,
-        max_tokens=2048,
-        response_format={'type': 'json_object'},
+    completion = _execute_with_rate_limit_backoff(
+        lambda: client.chat.completions.create(
+            model=SUMMARIZATION_MODEL,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=2048,
+            response_format={'type': 'json_object'},
+        ),
+        operation_name=f'follow-up email ({normalized_type})',
     )
 
     raw_content = (completion.choices[0].message.content or '').strip()

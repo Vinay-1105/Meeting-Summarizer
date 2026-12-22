@@ -1334,6 +1334,7 @@ export default function App() {
                       <SummaryCard
                         key={activeMeeting.id}
                         summary={activeMeeting.summary}
+                        persistedSummaryType={activeMeeting.summary_type}
                         summaryType={selectedSummaryType}
                         summaries={activeMeeting.summaries || {}}
                         onSelectSummaryType={(type) => {

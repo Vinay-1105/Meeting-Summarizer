@@ -311,7 +311,7 @@ def generate_meeting_pdf(meeting, raw_summary_type: str | None = 'executive') ->
         rightMargin=0.65 * inch,
         topMargin=0.65 * inch,
         bottomMargin=0.65 * inch,
-        title=f"Meeting Assistant - {meeting.filename}",
+        title=f"Meetwise - {meeting.filename}",
     )
 
     base_styles = getSampleStyleSheet()
@@ -393,7 +393,7 @@ def generate_meeting_pdf(meeting, raw_summary_type: str | None = 'executive') ->
     }
 
     story = [
-        Paragraph(_safe_pdf_text('MEETING ASSISTANT', bold_font), styles['brand']),
+        Paragraph(_safe_pdf_text('MEETWISE', bold_font), styles['brand']),
         Paragraph(_safe_pdf_text(meeting.filename, bold_font), styles['title']),
         Paragraph(
             _safe_pdf_text(
@@ -476,7 +476,7 @@ def generate_meeting_docx(meeting, raw_summary_type: str | None = 'executive') -
     doc = Document()
 
     brand_para = doc.add_paragraph()
-    brand_run = brand_para.add_run('MEETING ASSISTANT')
+    brand_run = brand_para.add_run('MEETWISE')
     brand_run.bold = True
     brand_run.font.size = Pt(10)
     brand_run.font.color.rgb = RGBColor(0x4F, 0x46, 0xE5)
