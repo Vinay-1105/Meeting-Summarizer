@@ -1096,3 +1096,158 @@ test('TranscriptViewer uses a centered reading container aligned with AudioPlaye
   assert.match(html, /Recording Playback/);
   assert.match(html, /Balanced_Transcript_Test\.wav/);
 });
+
+test('meetingFilters helpers support organization filters, display titles, and bulk/rename URLs', async () => {
+  const {
+    DEFAULT_HISTORY_FILTERS,
+    getMeetingDisplayTitle,
+    getLibraryViewKey,
+    buildMeetingsListUrl,
+    buildBulkMeetingsUrl,
+    buildMeetingRenameUrl,
+    hasActiveHistoryFilters,
+  } = await loadModule('src/utils/meetingFilters.js');
+
+  assert.equal(getMeetingDisplayTitle({ filename: 'raw.wav', title: null }), 'raw.wav');
+  assert.equal(getMeetingDisplayTitle({ filename: 'raw.wav', title: '  Board Review  ' }), 'Board Review');
+  assert.equal(getLibraryViewKey(DEFAULT_HISTORY_FILTERS), 'active');
+  assert.equal(getLibraryViewKey({ ...DEFAULT_HISTORY_FILTERS, favorite: 'true' }), 'favorites');
+  assert.equal(getLibraryViewKey({ ...DEFAULT_HISTORY_FILTERS, pinned: 'true' }), 'pinned');
+  assert.equal(getLibraryViewKey({ ...DEFAULT_HISTORY_FILTERS, archived: 'archived' }), 'archived');
+
+  assert.equal(hasActiveHistoryFilters({ ...DEFAULT_HISTORY_FILTERS, archived: 'archived' }), true);
+  assert.equal(
+    buildMeetingsListUrl('http://localhost:5000/api/meetings', {
+      ...DEFAULT_HISTORY_FILTERS,
+      archived: 'archived',
+      favorite: 'true',
+      q: 'Roadmap',
+    }),
+    'http://localhost:5000/api/meetings?q=Roadmap&archived=archived&favorite=true'
+  );
+  assert.equal(buildBulkMeetingsUrl('http://localhost:5000/api/meetings'), 'http://localhost:5000/api/meetings/bulk');
+  assert.equal(buildMeetingRenameUrl('http://localhost:5000/api/meetings', 12), 'http://localhost:5000/api/meetings/12/rename');
+});
+
+test('MeetingHistory renders pinned section above date groups, custom titles, fav/pin indicators, bulk checkboxes, and empty organization states', async () => {
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+  const referenceDate = new Date('2026-12-22T06:30:00Z');
+
+  const html = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        {
+          id: 1,
+          filename: 'old_pinned.wav',
+          title: 'Q1 Executive Kickoff',
+          is_pinned: true,
+          is_favorite: true,
+          is_archived: false,
+          status: 'completed',
+          has_summary: true,
+          created_at: '2025-01-10T09:00:00Z',
+        },
+        {
+          id: 2,
+          filename: 'today_unpinned.wav',
+          title: null,
+          is_pinned: false,
+          is_favorite: false,
+          is_archived: false,
+          status: 'completed',
+          has_summary: true,
+          created_at: '2026-12-22T05:00:00Z',
+        },
+      ],
+      filters: { q: '', status: 'all', date_range: 'all', date_from: '', date_to: '', archived: 'active', favorite: 'all', pinned: 'all' },
+      libraryCounts: { active: 2, archived: 1, favorites: 1, pinned: 1 },
+      onChangeFilters: () => {},
+      onResetFilters: () => {},
+      onUpdateMeetingOrg: () => {},
+      onRenameMeeting: () => {},
+      onBulkAction: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+
+  // Pinned section rendered before Today group & custom title shown with indicators
+  assert.match(html, /aria-label="Pinned meetings"/);
+  assert.match(html, /Q1 Executive Kickoff/);
+  assert.match(html, /today_unpinned\.wav/);
+  assert.ok(html.indexOf('aria-label="Pinned meetings"') < html.indexOf('aria-label="Today meetings"'));
+  assert.match(html, /aria-label="Select Q1 Executive Kickoff"/);
+  assert.match(html, /aria-label="Remove Q1 Executive Kickoff from favourites"/);
+  assert.match(html, /aria-label="More actions for Q1 Executive Kickoff"/);
+  assert.match(html, /aria-label="Favourite meetings"/);
+  assert.match(html, /aria-label="Archived meetings"/);
+  assert.match(html, /aria-label="Toggle multi-select"/);
+
+  // Empty Archived and Favourite states
+  const emptyArchivedHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [],
+      filters: { q: '', status: 'all', date_range: 'all', date_from: '', date_to: '', archived: 'archived', favorite: 'all', pinned: 'all' },
+      onChangeFilters: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+  assert.match(emptyArchivedHtml, /No archived meetings/);
+  assert.match(emptyArchivedHtml, /Back to Active/);
+
+  const emptyFavHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [],
+      filters: { q: '', status: 'all', date_range: 'all', date_from: '', date_to: '', archived: 'active', favorite: 'true', pinned: 'all' },
+      onChangeFilters: () => {},
+      onSelectMeeting: () => {},
+      referenceDate,
+    })
+  );
+  assert.match(emptyFavHtml, /No favourite meetings/);
+});
+
+test('MeetingHistory excludes pinned meetings from Recently Opened while preserving ordering and non-pinned recents', async () => {
+  const MeetingHistory = await loadComponent('src/components/MeetingHistory.jsx');
+  const referenceDate = new Date('2026-12-22T06:30:00Z');
+
+  // Case 1: Mixed pinned & unpinned recently opened meetings
+  const mixedHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        { id: 10, filename: 'Pinned_Top_Sync.wav', is_pinned: true, status: 'completed', has_summary: true, created_at: '2026-12-22T04:00:00Z' },
+        { id: 11, filename: 'Unpinned_Recent_A.wav', is_pinned: false, status: 'completed', has_summary: true, created_at: '2026-12-22T03:00:00Z' },
+        { id: 12, filename: 'Unpinned_Recent_B.wav', is_pinned: false, status: 'completed', has_summary: true, created_at: '2026-12-21T03:00:00Z' },
+      ],
+      recentlyOpenedIds: [10, 12, 11],
+      referenceDate,
+      onSelectMeeting: () => {},
+    })
+  );
+
+  const pinnedRowTitles = mixedHtml.match(/<p[^>]*>Pinned_Top_Sync\.wav<\/p>/g) || [];
+  assert.equal(pinnedRowTitles.length, 1);
+
+  // Recently Opened section renders unpinned recent items in exact [12, 11] order
+  const recentSectionMatch = mixedHtml.match(/<section aria-label="Recently opened meetings"[\s\S]*?<\/section>/);
+  assert.ok(recentSectionMatch);
+  assert.doesNotMatch(recentSectionMatch[0], /Pinned_Top_Sync\.wav/);
+  assert.ok(
+    recentSectionMatch[0].indexOf('Unpinned_Recent_B.wav') < recentSectionMatch[0].indexOf('Unpinned_Recent_A.wav')
+  );
+
+  // Case 2: Only a pinned meeting is in recentlyOpenedIds -> Recently Opened strip omitted completely
+  const onlyPinnedRecentHtml = renderToStaticMarkup(
+    React.createElement(MeetingHistory, {
+      meetings: [
+        { id: 10, filename: 'Pinned_Only_Recent.wav', is_pinned: true, status: 'completed', has_summary: true, created_at: '2026-12-22T04:00:00Z' },
+      ],
+      recentlyOpenedIds: [10],
+      referenceDate,
+      onSelectMeeting: () => {},
+    })
+  );
+  assert.match(onlyPinnedRecentHtml, /aria-label="Pinned meetings"/);
+  assert.doesNotMatch(onlyPinnedRecentHtml, /aria-label="Recently opened meetings"/);
+});
